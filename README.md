@@ -14,7 +14,7 @@ A browser-based 3D combat racing game inspired by Crystal Dynamics' **Crash 'N' 
 - **Combat racing.** Four weapons (Vulcan MG, Pulse Laser, Odin Missile, HEAV Mine), homing missiles that can be juked, rear-dropped mines, patrolling drones, and a marked Track Champion worth extra cash.
 - **Four-zone armor.** Front, rear, left and right zones take damage on their own. Any zone at zero destroys the car.
 - **Pit stops.** Keep right before the start/finish straight to enter the pit lane. Lift off to repair and rearm, or hold throttle to leave early with partial work.
-- **Floyd's Auto Shop.** Six upgrade families, four tiers each, with before/after stat previews.
+- **Floyd's Auto Shop.** Six upgrade families, four tiers each. Tier stats, prices, current-build stats and OWNED / NEXT / LOCKED states.
 - **Chase and cockpit cameras**, live track map, standings, lock reticle and a results screen that explains every point and dollar.
 - **Original synthwave soundtrack and SFX**, synthesised live with the Web Audio API. No audio files.
 - **Saves progress** in the browser (localStorage): tournament, records, rally clears, unlocks and champion.
@@ -88,7 +88,7 @@ npm run playtest          # full run (about 5 minutes)
 npm run playtest -- quick # first race, shop and reload only
 ```
 
-The script uses `playwright-core` with the local Google Chrome install. On other systems, set the browser path at the top of `scripts/playtest.mjs`. See [docs/PLAYTEST.md](docs/PLAYTEST.md) for scenarios, results and fixes found during testing.
+The script starts the dev server itself if none is running at `http://127.0.0.1:5173`, uses `playwright-core` with the local Google Chrome install, and writes fresh screenshots to `public/screenshots/`. On other systems, set `CHROME_PATH` to your Chrome or Chromium binary. See [docs/PLAYTEST.md](docs/PLAYTEST.md) for scenarios, results and fixes found during testing.
 
 ## Tech
 

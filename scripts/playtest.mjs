@@ -4,11 +4,14 @@
 //
 // Usage: npm run playtest            (full run; takes several minutes)
 //        node scripts/playtest.mjs quick   (boot + UI + one race + shop only)
+// If no dev server is listening at 127.0.0.1:5173, the script starts `npm run dev` itself.
+// Set CHROME_PATH to use a browser other than the macOS Google Chrome default.
 
 import { chromium } from 'playwright-core';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 
-const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const URL = 'http://127.0.0.1:5173/';
 const KEY = 'cnb_redline_save_v1';
 const SHOTS = 'public/screenshots';
@@ -16,6 +19,7 @@ const QUICK = process.argv.includes('quick');
 const LATE = process.argv.includes('late');
 const ONLY3 = process.argv.includes('s3');
 const ONLY45 = process.argv.includes('s45');
+const ONLY6 = process.argv.includes('s6');
 const DIAG = Boolean(process.env.DIAG);
 fs.mkdirSync(SHOTS, { recursive: true });
 
@@ -25,6 +29,20 @@ function check(name, cond, detail = '') {
   console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${detail ? `  — ${detail}` : ''}`);
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Make the playtest self-contained: start the Vite dev server when it is not already up.
+async function serverReachable() {
+  try { const res = await fetch(URL); return res.ok; } catch { return false; }
+}
+let serverProc = null;
+if (!(await serverReachable())) {
+  console.log('Starting dev server (npm run dev) ...');
+  serverProc = spawn('npm', ['run', 'dev'], { stdio: 'ignore', cwd: process.cwd() });
+  let up = false;
+  for (let i = 0; i < 80 && !up; i++) { await sleep(400); up = await serverReachable(); }
+  if (!up) { serverProc.kill(); throw new Error(`Dev server did not start at ${URL}`); }
+}
+process.on('exit', () => { try { serverProc?.kill(); } catch { /* ignore */ } });
 
 function fullUpgradeSave(overrides = {}) {
   const base = {
@@ -300,7 +318,7 @@ async function driveRace(page, { style = 'racer', maxMs = 110000, tag = 'race', 
 
 // ================================================================== SCENARIO 1: boot, menus, first tournament race, shop, reload
 console.log('\n=== SCENARIO 1: boot, help, tournament race 1, shop, reload ===');
-if (!LATE) {
+if (!LATE && !ONLY6) {
   const { context, page, logs } = await openGame();
   await sleep(1300);
   check('title screen visible', await page.evaluate(() => document.body.dataset.screen === 'title'));
@@ -435,7 +453,7 @@ if (!LATE) {
 }
 
 // ================================================================== SCENARIO 2: failure, continue, restart, exit
-if (!QUICK && !LATE) {
+if (!QUICK && !LATE && !ONLY6) {
   console.log('\n=== SCENARIO 2: wreck, continue, pause restart ===');
   {
     const { context, page, logs } = await openGame(tournamentSave({
@@ -491,7 +509,7 @@ if (!QUICK && !LATE) {
 }
 
 // ================================================================== SCENARIO 3: championship run
-if (!QUICK && !ONLY45) {
+if (!QUICK && !ONLY45 && !ONLY6) {
   console.log('\n=== SCENARIO 3: championship run (events 29 and 30) ===');
   {
     const seed = tournamentSave({
@@ -541,7 +559,7 @@ if (!QUICK && !ONLY45) {
   }
 }
 
-if (!QUICK && !ONLY3) {
+if (!QUICK && !ONLY3 && !ONLY6) {
   // ================================================================== SCENARIO 4: rally arcade flow
   console.log('\n=== SCENARIO 4: rally arcade flow ===');
   {
@@ -612,6 +630,54 @@ if (!QUICK && !ONLY3) {
     }
     check('no console or page errors in scenario 5', logs.length === 0, logs.slice(0, 6).join(' || '));
     await context.close();
+  }
+}
+
+// ================================================================== SCENARIO 6: robustness
+if (!QUICK) {
+  console.log('\n=== SCENARIO 6: damaged saves and title record line ===');
+  {
+    const seed = fullUpgradeSave({
+      records: { 'crash-course-0': null, 'whiplash-1': { lap: 'oops' }, 'firestorm-2': [] },
+      stats: { races: 1, wins: 1, kills: 1, bestLap: null },
+    });
+    const { context, page, logs } = await openGame(seed);
+    const bestTxt = (await page.textContent('#title-best')).replace(/\s+/g, ' ').trim();
+    check('boot survives broken record entries', await page.evaluate(() => document.body.dataset.screen === 'title' && Boolean(window.__cnb) && !document.getElementById('loading')));
+    check('broken records are dropped', bestTxt.includes('NO RECORDS YET'), bestTxt);
+    check('career stats use singular words', bestTxt.includes('1 RACE · 1 WIN · 1 WRECK') && !bestTxt.includes('1 RACES'), bestTxt);
+    check('no console or page errors with broken records', logs.length === 0, logs.slice(0, 4).join(' || '));
+    await context.close();
+
+    const ctx2 = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
+    const p2 = await ctx2.newPage();
+    const logs2 = [];
+    p2.on('pageerror', (e) => logs2.push(e.message));
+    await p2.addInitScript(({ key }) => { if (!localStorage.getItem(key)) localStorage.setItem(key, '{not valid json'); }, { key: KEY });
+    await p2.goto(URL, { waitUntil: 'load' });
+    await p2.waitForFunction(() => Boolean(window.__cnb), null, { timeout: 20000 });
+    await p2.waitForFunction(() => !document.getElementById('loading'), null, { timeout: 6000 }).catch(() => {});
+    await sleep(300);
+    const st2 = await p2.evaluate(() => ({ screen: document.body.dataset.screen, loading: Boolean(document.getElementById('loading')), raw: String(localStorage.getItem('cnb_redline_save_v1')).slice(0, 24), game: Boolean(window.__cnb) }));
+    check('boot survives unreadable save data', st2.screen === 'title' && !st2.loading && st2.game && st2.raw !== '{not valid json', `${JSON.stringify(st2)} errors=${logs2.length}`);
+    await ctx2.close();
+
+    const seed2 = fullUpgradeSave({
+      records: { 'crash-course-0': { lap: 16.983, holder: 'DRUGER', driverId: 'druger' } },
+      stats: { races: 1, wins: 1, kills: 1, bestLap: 16.983 },
+    });
+    const g3 = await openGame(seed2);
+    await shot(g3.page, '21-title-record.jpg');
+    const box = await g3.page.evaluate(() => {
+      const el = document.getElementById('title-best');
+      const b = el.getBoundingClientRect();
+      const hero = document.getElementById('title-hero-card').getBoundingClientRect();
+      return { width: Math.round(b.width), right: Math.round(b.right), heroLeft: Math.round(hero.left), overflow: el.scrollWidth > el.clientWidth + 2, text: [...el.children].map((c) => c.textContent.trim()).join(' ') };
+    });
+    check('title record line fits its box and clears the hero card', box.width <= 601 && box.right < box.heroLeft && !box.overflow, JSON.stringify(box));
+    check('title record line shows the record and career', box.text.includes('FASTEST RECORD 00:16.983 DRUGER · RUST BELT RUN') && box.text.includes('1 RACE · 1 WIN · 1 WRECK'), box.text);
+    check('no console or page errors in scenario 6', logs2.length === 0 && g3.logs.length === 0, [...logs2, ...g3.logs].slice(0, 4).join(' || '));
+    await g3.context.close();
   }
 }
 

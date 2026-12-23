@@ -867,7 +867,7 @@ export class Race {
         const rec = !this.recordBroken && lapTime < this.recordAtStart;
         if (rec) {
           this.recordBroken = true;
-          this._pushTicker(`NEW LAP RECORD ${formatTime(lapTime)} · +$${SCORING.recordMoney}`, 'record');
+          this._pushTicker(this.mode === 'tournament' ? `NEW LAP RECORD ${formatTime(lapTime)} · +$${SCORING.recordMoney}` : `NEW LAP RECORD ${formatTime(lapTime)}`, 'record');
           this.audio?.recordFanfare();
         }
         if (p.completedLaps >= this.laps) {

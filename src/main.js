@@ -60,7 +60,19 @@ function mergeSave(base, raw) {
   if (!raw || typeof raw !== 'object') return base;
   const out = defaultSave();
   out.settings = { ...out.settings, ...(raw.settings || {}) };
-  out.records = (raw.records && typeof raw.records === 'object') ? { ...raw.records } : {};
+  out.records = {};
+  if (raw.records && typeof raw.records === 'object' && !Array.isArray(raw.records)) {
+    for (const [id, rec] of Object.entries(raw.records)) {
+      const lap = Number(rec?.lap);
+      if (rec && typeof rec === 'object' && Number.isFinite(lap) && lap > 0) {
+        out.records[id] = {
+          lap,
+          holder: typeof rec.holder === 'string' ? rec.holder : '',
+          ...(DRIVER_MAP[rec.driverId] ? { driverId: rec.driverId } : {}),
+        };
+      }
+    }
+  }
   out.rally = {
     unlocked: Array.isArray(raw.rally?.unlocked) && raw.rally.unlocked.length === 6 ? raw.rally.unlocked.map(Boolean) : out.rally.unlocked,
     completed: Array.isArray(raw.rally?.completed) ? raw.rally.completed.filter((x) => typeof x === 'string') : [],
@@ -89,7 +101,14 @@ function mergeSave(base, raw) {
   if (raw.champion && DRIVER_MAP[raw.champion.driverId]) {
     out.champion = { driverId: raw.champion.driverId, date: raw.champion.date || '' };
   }
-  out.stats = { ...out.stats, ...(raw.stats || {}) };
+  const rs = raw.stats && typeof raw.stats === 'object' ? raw.stats : {};
+  const rsBest = Number(rs.bestLap);
+  out.stats = {
+    races: Math.max(0, Math.round(Number(rs.races) || 0)),
+    wins: Math.max(0, Math.round(Number(rs.wins) || 0)),
+    kills: Math.max(0, Math.round(Number(rs.kills) || 0)),
+    bestLap: Number.isFinite(rsBest) && rsBest > 0 ? rsBest : null,
+  };
   if (typeof out.settings.lastDriver !== 'string' || !DRIVER_MAP[out.settings.lastDriver]) out.settings.lastDriver = 'druger';
   if (!['high', 'performance'].includes(out.settings.quality)) out.settings.quality = 'high';
   if (!['chase', 'cockpit'].includes(out.settings.viewMode)) out.settings.viewMode = 'chase';
@@ -103,6 +122,7 @@ function loadSave() {
     return mergeSave(defaultSave(), JSON.parse(raw));
   } catch (err) {
     console.warn('Could not read save data', err);
+    try { localStorage.removeItem(SAVE_KEY); } catch { /* ignore */ }
     return defaultSave();
   }
 }
@@ -298,6 +318,7 @@ function trackNameFromId(trackId) {
 }
 
 function renderTitle() {
+  state.mode = 'tournament';
   const hasT = Boolean(save.tournament);
   const cont = $('btn-continue-tournament');
   const start = $('btn-start-tournament');
@@ -322,27 +343,28 @@ function renderTitle() {
     start.classList.add('primary');
   }
 
-  // Champion and run summary.
+  // Active run takes priority over the champion banner; the crown returns when no run is open.
   const champEl = $('title-champion');
-  if (save.champion) {
-    const cd = DRIVER_MAP[save.champion.driverId];
-    champEl.hidden = false;
-    champEl.innerHTML = `<span class="champ-star">★</span><div><b>REIGNING CHAMPION</b><span>${esc(cd?.name || 'UNKNOWN')} · ${esc(cd?.car || '')} · crowned ${esc(save.champion.date || '')}</span></div>`;
-  } else if (hasT) {
+  if (hasT) {
     const t = save.tournament;
     const drv = DRIVER_MAP[t.driverId];
     champEl.hidden = false;
     champEl.innerHTML = `<span class="champ-star">◆</span><div><b>ACTIVE RUN · ${esc(drv?.name || '')}</b><span>${formatMoney(t.cash)} cash · ${t.points} pts · ${t.continues} continues</span></div>`;
+  } else if (save.champion) {
+    const cd = DRIVER_MAP[save.champion.driverId];
+    champEl.hidden = false;
+    champEl.innerHTML = `<span class="champ-star">★</span><div><b>REIGNING CHAMPION</b><span>${esc(cd?.name || 'UNKNOWN')} · ${esc(cd?.car || '')} · crowned ${esc(save.champion.date || '')}</span></div>`;
   } else {
     champEl.hidden = true;
   }
 
   // Best record line.
   const bestEl = $('title-best');
-  const recs = Object.entries(save.records);
-  const statsLine = `CAREER · ${save.stats.races || 0} RACES · ${save.stats.wins || 0} WINS · ${save.stats.kills || 0} WRECKS`;
+  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 'S'}`;
+  const statsLine = `CAREER · ${plural(save.stats.races || 0, 'RACE')} · ${plural(save.stats.wins || 0, 'WIN')} · ${plural(save.stats.kills || 0, 'WRECK')}`;
+  const recs = Object.entries(save.records).filter(([, rec]) => rec && Number.isFinite(rec.lap));
   if (recs.length) {
-    recs.sort((a, b) => (a[1].lap || 999) - (b[1].lap || 999));
+    recs.sort((a, b) => a[1].lap - b[1].lap);
     const [id, rec] = recs[0];
     bestEl.innerHTML = `<span class="tb-label">FASTEST RECORD</span><b>${formatTime(rec.lap)}</b><span>${esc(rec.holder || '')} · ${esc(trackNameFromId(id))}</span><span class="tb-stats">${statsLine}</span>`;
   } else {
@@ -372,7 +394,7 @@ function renderTitle() {
       </div>
       <button id="btn-hero-change" class="btn small ghost">CHANGE DRIVER</button>
     </div>`;
-  $('btn-hero-change')?.addEventListener('click', () => { audio.uiClick(); openDriverSelect(state.mode || 'tournament'); });
+  $('btn-hero-change')?.addEventListener('click', () => { audio.uiClick(); openDriverSelect('tournament'); });
 }
 
 // ------------------------------------------------------------------ Driver select
@@ -961,7 +983,7 @@ function handleRaceFinish(result) {
   state.screen = 'results';
   document.body.dataset.screen = 'results';
   document.querySelectorAll('.screen').forEach((s) => s.classList.toggle('active', s.id === 'screen-results'));
-  applyAccent(result.mode === 'rally' || true ? outcome.circuit.accent : '#ff7a2a', outcome.circuit.accent2);
+  applyAccent(outcome.circuit.accent, outcome.circuit.accent2);
   renderResults();
 }
 

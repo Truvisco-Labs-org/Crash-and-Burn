@@ -133,10 +133,10 @@ Contemporary reviews praised the visuals and sense of speed. GamePro called it s
 - Real collisions, speed loss and explosions that visibly remove rivals from the road.
 - Distinct handling, top speed, armor and weapon feel for every car.
 - Each track has a readable identity and a visible minimap.
-- The shop marks owned upgrades and previews each stat change.
+- The shop marks OWNED, NEXT and LOCKED tiers and shows the car's current stats.
 - A post-race results screen explains every credit and point.
 - Keyboard and mouse/touch-friendly menus, pause menu, audio settings and saved progress.
-- A persistent tutorial overlay on the first race.
+- A controls hint strip at the start of every race, plus a How to Play and Settings panel.
 
 ## 10. Sources
 

@@ -94,7 +94,7 @@ Each circuit has five named tracks (30 in total), for example Crash Course has R
 
 ### Racing model
 
-- Fixed-step simulation (60 Hz steps with an accumulator, capped catch-up) in `Race.update`.
+- Frame-time simulation in `Race.update`: each frame's delta is capped at 0.05 s, so a slow frame cannot jump the simulation far ahead.
 - **Throttle / brake:** acceleration falls with speed; braking is strong. Off-road is impossible; barriers stop you.
 - **Steering:** moves lateral offset `d` with inertia. Steering rate, lateral speed and grip come from the car's handling stat and the surface. A hard late swerve can juke a homing missile.
 - **Walls:** hitting a barrier at speed, or grinding along it with the wheel turned into it, takes armor damage from that side, costs speed and starts a short impact cooldown. Continuous grinding is a real penalty.
@@ -108,7 +108,7 @@ Each circuit has five named tracks (30 in total), for example Crash Course has R
 - Every car has four armor zones: **front, rear, left, right**. The HUD shows each zone as a number and a bar; colors move from green to amber to red, and a critical zone warns the player.
 - Any zone at zero destroys the car. A wrecked rival is removed from the road and credited to the attacker (or marked as a wall wreck if no attacker).
 - A wrecked player sees the wreck camera, a WRECKED banner and the results screen with a continue or retry option.
-- Destroyed cars are classified below finishers, in reverse elimination order: the first car out finishes last.
+- Destroyed cars are classified below finishers, in elimination order: the first car out is placed highest among the wrecks (if a car dies while two rivals are still running, it finishes 3rd), as in the original.
 - Damage directions: bullets and mines hit the rear when fired from behind, the front when you drive into a mine or get shot from the front; missiles hit the rear; wall hits damage the side you touch; explosion splash can hit nearby zones.
 
 ### Weapons
@@ -165,7 +165,7 @@ Six categories, four tiers each (tier 0 is stock, included with the car). Upgrad
 | Armor | Kevlar Weave $800 · Reactive Plating $1,800 · Regenerative Mesh $3,400 | Armor 125% / 152% / 185% and slow in-race repair (+0.12 / 0.24 / 0.42 per second per zone) |
 | Special | Nitro Boost $650 · Combat Tires $1,500 · Afterburner Rig $2,800 | Nitro tank 3.4 / 4.0 / 4.8 s, boost 32% / 38% / 45%, up to +4.5% top speed and +10% grip |
 
-Maxing all six categories costs $26,850. The shop shows the current tier, the next tier's stats, a before/after preview, what you own, and a "fully upgraded" state. You cannot buy what you cannot afford or a tier without the one before it.
+Maxing all six categories costs $26,850. The shop lists all four tiers for each category with their stats, prices and OWNED / NEXT / LOCKED badges, highlights the next tier and the cash left after buying it, shows the car's current build stats in the side panel, and shows a "fully upgraded" state at tier 3. You cannot buy what you cannot afford or a tier without the one before it.
 
 ## 7. Presentation
 
@@ -175,7 +175,7 @@ Maxing all six categories costs $26,850. The shop shows the current tier, the ne
 - **Driver select:** all six drivers with portraits, specialties, bios and Rally stats; mode toggle for Tournament / Rally Arcade.
 - **Rally circuit board:** six circuit cards with minimaps, cleared counts, surface chips, lock state and unlock condition.
 - **Briefing:** track map, start corner, record, grid slot, Track Champion, rival grid, field notes and Start Race.
-- **Race HUD:** position, lap, time, best lap, live standings with gaps, minimap with car dots, surface warning, four-zone armor panel, speed, gear, speed bar, nitro bar, four weapon slots, countdown/GO/FINISH banners, lock reticle, ticker, pit hint, pit service overlay, pause button, first-race tutorial hint.
+- **Race HUD:** position, lap, time, best lap, live standings with gaps, minimap with car dots, surface warning, four-zone armor panel, speed, gear, speed bar, nitro bar, four weapon slots, countdown/GO/FINISH banners, lock reticle, ticker, pit hint, pit service overlay, pause button, and a controls hint strip for the first 14 seconds of each race.
 - **Cockpit view:** steering wheel, pillars and dash overlay, with the same HUD.
 - **Results:** headline, subline, badges (record, unlock, wrecks, champion), action buttons, stat cards and a compact classification table.
 - **Shop:** tabs per category, tier cards, stat preview, cash chip, "NEXT EVENT" button.
@@ -184,8 +184,8 @@ Maxing all six categories costs $26,850. The shop shows the current tier, the ne
 ### Rendering
 
 - One WebGL renderer (`index.html` canvas `#gl`). A single animation loop in `main.js` renders either the showroom (menus) or the active race.
-- **High quality:** `EffectComposer` → `RenderPass` → `UnrealBloomPass` (strength 0.26, radius 0.4, threshold 1.12) → `OutputPass`, plus the environment map and higher pixel ratio. Bloom is applied to race and results only; the showroom is drawn directly because bloom overexposed it.
-- **Performance:** direct render with no bloom pass, lower pixel ratio, simpler sky.
+- **High quality:** `EffectComposer` → `RenderPass` → `UnrealBloomPass` (strength 0.26, radius 0.4, threshold 1.12) → `OutputPass`, plus a higher pixel ratio. Bloom is applied to race and results only; the showroom is drawn directly because bloom overexposed it.
+- **Performance:** direct render with no bloom pass, lower pixel ratio and slightly higher exposure. Both modes use the same world, sky shader, lights and environment map.
 - The race world has fog, a sky dome with sun, procedural scenery, particle systems and a moving sun/light setup per theme.
 - Responsive layout for desktop and smaller windows; the UI scales typography and columns.
 
@@ -199,8 +199,8 @@ Maxing all six categories costs $26,850. The shop shows the current tier, the ne
 ### Save data
 
 - Saved in `localStorage` under `cnb_redline_save_v1`.
-- Contains: settings (music, sfx, quality, default camera, last driver, tutorial seen), per-track lap records, rally progress (`unlocked[6]`, `completed[]`), active tournament (driver, event index, cash, points, standings, kills, wins, continues, upgrades, last finish), champion, and career stats.
-- `mergeSave` sanitises loaded data: unknown drivers, bad upgrade levels, invalid settings and malformed tournament data are repaired or dropped instead of crashing.
+- Contains: settings (music, sfx, quality, default camera, last driver), per-track lap records, rally progress (`unlocked[6]`, `completed[]`), active tournament (driver, event index, cash, points, standings, kills, wins, continues, upgrades, last finish), champion, and career stats.
+- `mergeSave` sanitises loaded data: unknown drivers, bad upgrade levels, invalid settings, malformed tournament data, broken record entries (a null or non-numeric lap is dropped) and bad career stats are repaired or dropped instead of crashing. Unreadable JSON is discarded and a fresh save is used.
 
 ## 8. Architecture
 
