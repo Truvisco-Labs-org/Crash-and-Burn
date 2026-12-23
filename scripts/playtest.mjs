@@ -483,7 +483,7 @@ if (!LATE && !ONLY6) {
   await sleep(650);
   const musicB = await musicSnap();
   const musicAdv = musicB.step >= musicA.step ? musicB.step - musicA.step : musicB.step + musicB.loop - musicA.step;
-  check('race music plays the circuit song', musicB.song === 'crash-course' && musicB.track === 'crash-course' && musicB.loop === 704 && musicAdv >= 3 && musicB.state === 'running' && musicB.gain > 0.45,
+  check('race music plays the circuit song', musicB.song === 'crash-course' && musicB.track === 'crash-course' && musicB.loop === 896 && musicAdv >= 3 && musicB.state === 'running' && musicB.gain > 0.45,
     `song ${musicA.song} -> ${musicB.song}, loop ${musicB.loop}, steps +${musicAdv} in 0.65 s, gain ${musicB.gain.toFixed(3)}, state ${musicB.state}`);
 
   // Pause via P during countdown, verify frozen, resume via button.
@@ -701,6 +701,9 @@ if (!QUICK && !ONLY3 && !ONLY6) {
     await page.waitForFunction(() => document.body.dataset.screen === 'rally');
     await sleep(700);
     check('rally circuit board lists 6 circuits', (await page.locator('#rally-grid .circuit-card').count()) === 6);
+    const cardSongs = await page.evaluate(() => [...document.querySelectorAll('#rally-grid .circuit-card')].map((el) => (el.querySelector('.circuit-card-song')?.textContent || '').replace(/\s+/g, ' ').trim()));
+    check('every circuit card shows its song name and style', cardSongs.length === 6 && cardSongs.every((t) => t.length > 0) && cardSongs[0].includes('Slag Hammer') && /thrash metal/i.test(cardSongs[0]) && cardSongs[3].includes('Rust Belt Rocker') && cardSongs[3].toLowerCase().includes("rock 'n' roll") && cardSongs[4].includes('Winterfang') && cardSongs[5].includes('The Last Burn') && /power metal/i.test(cardSongs[5]), cardSongs.join(' | '));
+    check('a heavy metal circuit is open from the start and plays first', await page.evaluate(() => document.querySelector('.circuit-card[data-circuit="0"]').dataset.locked === 'false' && document.querySelector('.circuit-card[data-circuit="0"] .circuit-card-song').classList.contains('metal')));
     check('Wasteland and Deathdrome start locked', await page.evaluate(() => document.querySelector('.circuit-card[data-circuit="4"]').dataset.locked === 'true' && document.querySelector('.circuit-card[data-circuit="5"]').dataset.locked === 'true'));
     await shot(page, '17-rally-circuits.jpg');
     await page.click('.circuit-card[data-circuit="4"]');

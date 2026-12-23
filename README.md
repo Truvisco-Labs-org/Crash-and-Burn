@@ -16,7 +16,7 @@ A browser-based 3D combat racing game inspired by Crystal Dynamics' **Crash 'N' 
 - **Pit stops.** Keep right before the start/finish straight to enter the pit lane. Lift off to repair and rearm, or hold throttle to leave early with partial work.
 - **Floyd's Auto Shop.** Six upgrade families, four tiers each. Tier stats, prices, current-build stats and OWNED / NEXT / LOCKED states.
 - **Chase and cockpit cameras**, live track map, standings, lock reticle and a results screen that explains every point and dollar.
-- **Original rock 'n' roll soundtrack and SFX**, synthesised live with the Web Audio API. No audio files.
+- **Original rock 'n' roll and heavy metal soundtrack and SFX**, synthesised live with the Web Audio API. No audio files. Seven songs: four rock 'n' roll and three heavy metal. Crash Course, the first circuit and open from the start, plays thrash metal ("Slag Hammer"); Whiplash and Shockwave play desert rock and hard rock; Firestorm plays rock 'n' roll; Wasteland and Deathdrome play doom-flavoured heavy metal and a twin-guitar power metal anthem. Each Rally circuit card shows its song name and style.
 - **Saves progress** in the browser (localStorage): tournament, records, rally clears, unlocks and champion.
 - **High and Performance graphics modes.**
 
@@ -98,7 +98,7 @@ The script starts the dev server itself if none is running at `http://127.0.0.1:
 - Fonts via `@fontsource`: Bebas Neue, Rajdhani, Chakra Petch, Share Tech Mono.
 - `playwright-core` drives the headless Chrome playtest.
 
-Source layout: `src/main.js` (app shell and menus), `src/race.js` (race engine), `src/track.js` (track generator), `src/world.js` + `src/worldArt.js` (race world), `src/carModel.js` (cars), `src/showroom.js` (title showroom), `src/effects.js` (particles), `src/audio.js` (sound effects and music scheduler), `src/soundtrack.js` (live rock band engine), `src/songs.js` (song book), `src/data.js` (drivers, circuits, weapons, upgrades, scoring), `src/styles.css` (UI).
+Source layout: `src/main.js` (app shell and menus), `src/race.js` (race engine), `src/track.js` (track generator), `src/world.js` + `src/worldArt.js` (race world), `src/carModel.js` (cars), `src/showroom.js` (title showroom), `src/effects.js` (particles), `src/audio.js` (sound effects and music scheduler), `src/soundtrack.js` (live rock and heavy metal band engine), `src/songs.js` (rock song book), `src/songs-metal.js` (heavy metal songs), `src/data.js` (drivers, circuits, weapons, upgrades, scoring), `src/styles.css` (UI).
 
 ## Documentation
 

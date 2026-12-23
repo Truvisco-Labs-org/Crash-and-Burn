@@ -1,8 +1,9 @@
-// Rock 'n' roll band synthesized live with the Web Audio API.
+// Rock and heavy metal band synthesized live with the Web Audio API.
 // No audio files: distorted guitars, a clean rockabilly guitar with slapback
 // echo, bass, a full drum kit, honky-tonk piano and a rock organ are built
 // from oscillators, noise, waveshapers and generated speaker/room impulse
-// responses. The songs live in src/songs.js.
+// responses. The heavy metal songs add a tight palm-muted power-chord chug
+// and a tight double-kick drum hit. The songs live in src/songs.js.
 
 import { SONGS } from './songs.js';
 
@@ -19,13 +20,13 @@ const DRUM_KEYS = ['kick', 'snare', 'hat', 'ride', 'crash', 'clap', 'tom'];
 
 // Token alphabets the compiler accepts for each part.
 const TOKENS = {
-  gtr: /^[OSMDosmd.]$/,
+  gtr: /^[OSMDPosmdp.]$/,
   gtrClean: /^[CSRcsr.]$/,
   bass: /^[rtfseoRTFSEO.]$/,
   piano: /^[rtfseoRTFSEO.]$/,
   organ: /^[C.]$/,
   drums: {
-    kick: /^[Xxg.]$/, snare: /^[Xxg.]$/, hat: /^[Xxo.]$/, ride: /^[Xx.]$/,
+    kick: /^[XxgtT.]$/, snare: /^[Xxg.]$/, hat: /^[Xxo.]$/, ride: /^[Xx.]$/,
     crash: /^[Xx.]$/, clap: /^[Xx.]$/, tom: /^[hml.]$/,
   },
 };
@@ -372,27 +373,31 @@ export class RockBand {
       case 'D':
         this.distVoice([ch.root], t, sd * 1.2, { vel, pan: -0.08, det: 2, mute: true, drive: 1.1 });
         break;
+      case 'P':
+        // Tight palm-muted metal chug: power chord, heavy gain, short gate.
+        this.distVoice([ch.root, ch.root + 7, ch.root + 12], t, sd * 1.15, { vel, pan: 0.05, det: -2, mute: true, drive: 1.25, tight: true });
+        break;
       default: break;
     }
   }
 
-  distVoice(notes, t, dur, { vel = 1, pan = 0, det = 0, mute = false, drive = 1 } = {}) {
+  distVoice(notes, t, dur, { vel = 1, pan = 0, det = 0, mute = false, drive = 1, tight = false } = {}) {
     const ctx = this.ctx;
     const pre = ctx.createGain();
-    pre.gain.value = (mute ? 1.7 : 2.3) * drive;
+    pre.gain.value = (tight ? 2.0 : mute ? 1.7 : 2.3) * drive;
     const shaper = ctx.createWaveShaper();
-    shaper.curve = this.curve(mute ? 10 : 17);
+    shaper.curve = this.curve(tight ? 15 : mute ? 10 : 17);
     shaper.oversample = '2x';
     const hp = ctx.createBiquadFilter();
-    hp.type = 'highpass'; hp.frequency.value = 85;
+    hp.type = 'highpass'; hp.frequency.value = tight ? 95 : 85;
     const body = ctx.createBiquadFilter();
-    body.type = 'peaking'; body.frequency.value = 190; body.Q.value = 0.8; body.gain.value = mute ? 1 : 3;
+    body.type = 'peaking'; body.frequency.value = 190; body.Q.value = 0.8; body.gain.value = tight ? 3 : mute ? 1 : 3;
     const bite = ctx.createBiquadFilter();
-    bite.type = 'peaking'; bite.frequency.value = 2100; bite.Q.value = 0.9; bite.gain.value = mute ? 3 : 6;
+    bite.type = 'peaking'; bite.frequency.value = 2100; bite.Q.value = 0.9; bite.gain.value = tight ? 5 : mute ? 3 : 6;
     const lp = ctx.createBiquadFilter();
     lp.type = 'lowpass'; lp.Q.value = 0.8;
-    lp.frequency.setValueAtTime(mute ? 1700 : 5800, t);
-    lp.frequency.exponentialRampToValueAtTime(mute ? 950 : 3600, t + Math.min(dur, 0.3));
+    lp.frequency.setValueAtTime(tight ? 1500 : mute ? 1700 : 5800, t);
+    lp.frequency.exponentialRampToValueAtTime(tight ? 800 : mute ? 950 : 3600, t + Math.min(dur, 0.3));
     const env = ctx.createGain();
     const pn = ctx.createStereoPanner();
     pn.pan.value = pan;
@@ -400,7 +405,7 @@ export class RockBand {
     env.gain.setValueAtTime(0.0001, t);
     if (mute) {
       env.gain.linearRampToValueAtTime(peak, t + 0.004);
-      env.gain.exponentialRampToValueAtTime(peak * 0.3, t + Math.min(0.06, dur * 0.6));
+      env.gain.exponentialRampToValueAtTime(peak * (tight ? 0.22 : 0.3), t + Math.min(tight ? 0.045 : 0.06, dur * 0.6));
       env.gain.exponentialRampToValueAtTime(0.0001, t + dur);
     } else {
       env.gain.linearRampToValueAtTime(peak, t + 0.007);
@@ -624,7 +629,12 @@ export class RockBand {
     const tok = ev.tok;
     const vel = tok === 'X' || tok === 'H' || tok === 'M' || tok === 'L' ? 1 : tok === 'g' ? 0.42 : 0.85;
     switch (ev.drum) {
-      case 'kick': this.kick(t, tok === 'g' ? 0.45 : tok === 'x' ? 0.82 : 1); break;
+      case 'kick': {
+        if (tok === 'T') this.kick(t, 1, true);
+        else if (tok === 't') this.kick(t, 0.86, true);
+        else this.kick(t, tok === 'g' ? 0.45 : tok === 'x' ? 0.82 : 1);
+        break;
+      }
       case 'snare': this.snare(t, tok === 'g' ? 0.4 : tok === 'x' ? 0.85 : 1); break;
       case 'hat': this.hat(t, vel, tok === 'o'); break;
       case 'ride': this.ride(t, tok === 'X' ? 1 : 0.85); break;
@@ -635,22 +645,22 @@ export class RockBand {
     }
   }
 
-  kick(t, vel = 1) {
+  kick(t, vel = 1, tight = false) {
     const ctx = this.ctx;
     const o = ctx.createOscillator(); o.type = 'sine';
-    o.frequency.setValueAtTime(155, t);
-    o.frequency.exponentialRampToValueAtTime(44, t + 0.09);
+    o.frequency.setValueAtTime(tight ? 172 : 155, t);
+    o.frequency.exponentialRampToValueAtTime(tight ? 54 : 44, t + (tight ? 0.05 : 0.09));
     const g = ctx.createGain();
     g.gain.setValueAtTime(0.0001, t);
-    g.gain.linearRampToValueAtTime(0.63 * vel, t + 0.003);
-    g.gain.exponentialRampToValueAtTime(0.28, t + 0.09);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.3);
-    o.connect(g); g.connect(this.comp); o.start(t); o.stop(t + 0.32);
+    g.gain.linearRampToValueAtTime((tight ? 0.56 : 0.63) * vel, t + 0.003);
+    g.gain.exponentialRampToValueAtTime(tight ? 0.2 * vel : 0.28, t + (tight ? 0.05 : 0.09));
+    g.gain.exponentialRampToValueAtTime(0.0001, t + (tight ? 0.115 : 0.3));
+    o.connect(g); g.connect(this.comp); o.start(t); o.stop(t + (tight ? 0.135 : 0.32));
     const n = ctx.createBufferSource(); n.buffer = this.noiseBuf;
     const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 1800;
     const ng = ctx.createGain();
-    ng.gain.setValueAtTime(0.16 * vel, t);
-    ng.gain.exponentialRampToValueAtTime(0.0001, t + 0.018);
+    ng.gain.setValueAtTime((tight ? 0.14 : 0.16) * vel, t);
+    ng.gain.exponentialRampToValueAtTime(0.0001, t + (tight ? 0.012 : 0.018));
     n.connect(hp); hp.connect(ng); ng.connect(this.comp);
     n.start(t, Math.random()); n.stop(t + 0.03);
   }

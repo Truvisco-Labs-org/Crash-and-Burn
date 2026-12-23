@@ -173,7 +173,7 @@ Maxing all six categories costs $26,850. The shop lists all four tiers for each 
 
 - **Title:** live 3D showroom (turntable with the featured driver's car, synthwave sun and ring floor), main menu, featured-driver card, career record line, reigning champion panel, and a Continue Tournament button when a run is active.
 - **Driver select:** all six drivers with portraits, specialties, bios and Rally stats; mode toggle for Tournament / Rally Arcade.
-- **Rally circuit board:** six circuit cards with minimaps, cleared counts, surface chips, lock state and unlock condition.
+- **Rally circuit board:** six circuit cards with a minimap, the circuit's song name and style (for example "Slag Hammer" — Thrash metal), cleared count, surface chips, lock state and unlock condition.
 - **Briefing:** track map, start corner, record, grid slot, Track Champion, rival grid, field notes and Start Race.
 - **Race HUD:** position, lap, time, best lap, live standings with gaps, minimap with car dots, surface warning, four-zone armor panel, speed, gear, speed bar, nitro bar, four weapon slots, countdown/GO/FINISH banners, lock reticle, ticker, pit hint, pit service overlay, pause button, and a controls hint strip for the first 14 seconds of each race.
 - **Cockpit view:** steering wheel, pillars and dash overlay, with the same HUD.
@@ -189,14 +189,14 @@ Maxing all six categories costs $26,850. The shop lists all four tiers for each 
 - The race world has fog, a sky dome with sun, procedural scenery, particle systems and a moving sun/light setup per theme.
 - Responsive layout for desktop and smaller windows; the UI scales typography and columns.
 
-### Sound (`src/audio.js`, `src/soundtrack.js`, `src/songs.js`)
+### Sound (`src/audio.js`, `src/soundtrack.js`, `src/songs.js`, `src/songs-metal.js`)
 
 - Fully synthesised with the Web Audio API. No audio files.
-- Seven original rock 'n' roll songs: the title theme and one per circuit. Title: Redline Boogie (D, 126 BPM, shuffled rockabilly boogie with honky-tonk piano and a clean guitar). Circuits: Rust Belt Rocker (Crash Course, D, 152), Red Mesa Stomp (Whiplash, E minor, 140), Tidal Fury (Shockwave, D minor, 132), Cinder Rocket (Firestorm, E minor, 168), Frozen Steel Blues (Wasteland, D minor, 84, half-time heavy blues) and The Last Burn (Deathdrome, A minor, 160, twin harmony guitars). The 1993 Crash 'N' Burn score set the mood; every riff and melody is original.
-- The band engine (`RockBand` in `src/soundtrack.js`) plays double-tracked distorted rhythm guitars through a synthetic speaker-cabinet impulse, a clean rockabilly guitar with slapback echo, a lead guitar with bends and vibrato, bass, drums (kick, snare, hats, ride, crash, toms, clap), honky-tonk piano and a rock organ, all through a music compressor and a synthetic room reverb.
+- Seven original songs: four rock 'n' roll and three heavy metal, the title theme and one per circuit. **Rock 'n' roll** (`src/songs.js`): Redline Boogie (title, D, 126 BPM, shuffled rockabilly boogie with honky-tonk piano and a clean guitar), Rust Belt Rocker (Firestorm, D, 152), Red Mesa Stomp (Whiplash, E minor, 140) and Tidal Fury (Shockwave, D minor, 132, heavy hard rock). **Heavy metal** (`src/songs-metal.js`): Slag Hammer (Crash Course, E minor, 184, thrash / speed metal with galloped palm-muted chugs, double kick, Phrygian F and a B7 harmonic-minor cadence, shredding 16th-note solo), Winterfang (Wasteland, F# minor, 100, doom-flavoured heavy metal built on a syncopated 3+3+2 stomp with a wide-open chorus and long bends) and The Last Burn (Deathdrome, A minor, 172, power metal anthem with double-kick drive, a twin-guitar harmony bridge in diatonic thirds, a lower harmony guitar under the final chorus and a heroic lead hook). The 1993 Crash 'N' Burn score set the mood; every riff and melody is original.
+- The band engine (`RockBand` in `src/soundtrack.js`) plays double-tracked distorted rhythm guitars through a synthetic speaker-cabinet impulse, a clean rockabilly guitar with slapback echo, a lead guitar with bends and vibrato, bass, drums (kick, snare, hats, ride, crash, toms, clap), honky-tonk piano and a rock organ, all through a music compressor and a synthetic room reverb. The heavy metal songs add two engine sounds: a tight palm-muted power-chord chug (guitar tokens `P`/`p`, heavy gain with a short 1.15-step gate and a dark low-pass sweep) and a tight double-kick drum hit (kick tokens `T`/`t`, a short 115 ms thump) for 16th-note double bass and gallop kicks.
 - Each song is a song-book entry (`src/songs.js`) of chord bars, 16-step patterns and note lists. A timer schedules each sixteenth-note step ahead on the audio clock. Songs with swing push the off-beat eighth of each beat later, for a shuffle feel.
 - The compiler checks every pattern's length and tokens, chord names and note durations when a song loads. If a song fails to load, the game warns and keeps the title song instead of stopping the race.
-- Menus play the title song. Each race plays its circuit song with the music at full level, and the song drops to a lower level on the results screen (music bus 0.31 against 0.50 in the race). The music setting turns the soundtrack on or off.
+- Menus play the title song. Each race plays its circuit song: Crash Course, open from the start in both modes, plays Slag Hammer (heavy metal), so the first race is metal. Each Rally circuit card shows its circuit song's name and style. The race plays the song at full level, and the song drops to a lower level on the results screen (music bus 0.31 against 0.50 in the race). The music setting turns the soundtrack on or off.
 - Synthesised engine loop tied to throttle and speed, weapon fire, laser, missile lock and launch, explosions, hits, armor warnings, pit service, countdown beeps, finish sting, and UI clicks.
 - Music and SFX have independent settings. Audio starts after the first user gesture, as browsers require.
 
@@ -221,8 +221,9 @@ Maxing all six categories costs $26,850. The shop lists all four tiers for each 
 | `src/race.js` | Race engine: physics, weapons, missiles, mines, drones, AI, damage, pit lane, camera, HUD updates, banners/tickers, results payload, input, disposal |
 | `src/effects.js` | Particles, explosions, sparks, beams, trails, shockwaves |
 | `src/audio.js` | Web Audio sound effects, engine loop and music scheduler |
-| `src/soundtrack.js` | Live rock band engine: guitar, bass, drums, piano, organ, reverb |
-| `src/songs.js` | Song book: seven original rock 'n' roll songs |
+| `src/soundtrack.js` | Live rock and heavy metal band engine: guitar, bass, drums, piano, organ, reverb |
+| `src/songs.js` | Rock song book: four rock 'n' roll songs plus the `SONGS` map |
+| `src/songs-metal.js` | Heavy metal song book: Slag Hammer, Winterfang, The Last Burn |
 | `src/styles.css` | Complete UI styling, HUD, screens, modals, responsive rules |
 | `scripts/playtest.mjs` | Headless end-to-end playtest with a real-input bot and screenshots |
 

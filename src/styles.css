@@ -769,6 +769,36 @@ body[data-screen='results'] #gl {
   text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
 }
 .circuit-card-name { position: relative; z-index: 1; font-family: var(--font-display); font-weight: 400; font-size: 33px; line-height: 0.9; letter-spacing: 0.025em; color: #fff8ec; }
+.circuit-card-song {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-family: var(--font-tech);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: #d7dde7;
+  white-space: nowrap;
+}
+.circuit-card-song .song-note { flex: none; font-size: 12px; line-height: 1; color: var(--c2); }
+.circuit-card-song .song-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.circuit-card-song .song-style {
+  flex: none;
+  margin-left: auto;
+  padding: 2px 7px 1px;
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: #cfd5df;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+}
+.circuit-card-song.metal .song-name { color: #ffd9a6; }
+.circuit-card-song.metal .song-style { color: #1b0d04; background: linear-gradient(90deg, #ffb42e, #ff5a2a); border-color: transparent; }
 .circuit-card-blurb { position: relative; z-index: 1; margin: 0; min-height: 37px; font-size: 12.5px; font-weight: 500; line-height: 1.42; color: #b5bcc9; }
 .circuit-card-meta {
   position: relative;
@@ -1878,6 +1908,7 @@ body[data-screen='results'] #gl {
   .dd-tagline { margin: 7px 0 4px; font-size: 14.5px; }
   .circuit-card-art { height: 82px; }
   .circuit-card-blurb { min-height: 34px; font-size: 12px; }
+  .circuit-card-song { font-size: 10px; }
   .briefing-map { height: 150px; }
   .briefing-track-name { font-size: clamp(34px, 3.4vw, 48px); }
   .rival-row { padding-top: 2px; padding-bottom: 2px; }

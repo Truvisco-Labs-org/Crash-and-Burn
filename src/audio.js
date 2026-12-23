@@ -1,6 +1,6 @@
-// Fully synthesized Web Audio: an original rock 'n' roll soundtrack (see
-// src/soundtrack.js and src/songs.js), engine, weapons, UI feedback and
-// explosions. No audio files are required.
+// Fully synthesized Web Audio: an original rock and heavy metal soundtrack
+// (see src/soundtrack.js, src/songs.js and src/songs-metal.js), engine,
+// weapons, UI feedback and explosions. No audio files are required.
 
 import { RockBand } from './soundtrack.js';
 
@@ -57,7 +57,7 @@ export class GameAudio {
       for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
       this.noiseBuf = buf;
 
-      // The rock 'n' roll band: guitars, bass, drums, piano and organ.
+      // The rock and heavy metal band: guitars, bass, drums, piano and organ.
       this.band = new RockBand(ctx, this.musicBus, this.noiseBuf);
       this.band.setSong(this.trackId);
 

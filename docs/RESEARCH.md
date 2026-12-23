@@ -126,7 +126,7 @@ Contemporary reviews praised the visuals and sense of speed. GamePro called it s
 | 30 tracks in six circuits | All 30 tracks procedurally built across five circuit variants each, with distinct palettes, layouts, surface zones and names. AI names all five opponents per race. |
 | Drones and track champion | Drone traffic adds hazards, and one rival is marked Track Champion for bonus cash. |
 | Dual views | Chase and Cockpit views. Chase shows lock bracket and weapon details; Cockpit shows a dashboard overlay with the original's instrument feel. |
-| 2044 Deathdrome attitude | Retro-futurist poster UI, bold display type, glowing displays, an original rock 'n' roll soundtrack and a hand-built Web Audio engine. |
+| 2044 Deathdrome attitude | Retro-futurist poster UI, bold display type, glowing displays, an original rock and heavy metal soundtrack and a hand-built Web Audio engine. |
 
 ### Deliberate improvements over the original
 

@@ -29,6 +29,7 @@ import { getTrack } from './track.js';
 import { Showroom } from './showroom.js';
 import { Race } from './race.js';
 import { GameAudio } from './audio.js';
+import { SONGS } from './songs.js';
 
 // ------------------------------------------------------------------ Helpers
 const SAVE_KEY = 'cnb_redline_save_v1';
@@ -555,6 +556,7 @@ function renderRallyScreen() {
     const track = getTrack(i, nextTi);
     const cleared = (save.rally.completed || []).filter((id) => id.startsWith(`${c.id}-`)).length;
     const map = track.minimap;
+    const song = SONGS[c.id];
     let best = null;
     for (let ti = 0; ti < 5; ti++) {
       const rec = save.records[`${c.id}-${ti}`];
@@ -575,6 +577,11 @@ function renderRallyScreen() {
           <span class="circuit-art-track">${locked ? 'ACCESS DENIED' : esc(c.tracks[nextTi])}</span>
         </div>
         <div class="circuit-card-name">${esc(c.name)}</div>
+        <div class="circuit-card-song${song?.metal ? ' metal' : ''}">
+          <span class="song-note" aria-hidden="true">♪</span>
+          <span class="song-name">${esc(song?.name || '')}</span>
+          <span class="song-style">${esc(song?.style || '')}</span>
+        </div>
         <p class="circuit-card-blurb">${esc(c.blurb)}</p>
         <div class="circuit-card-meta">
           <span>${best != null ? `BEST LAP ${formatTime(best)}` : 'NO RECORD SET'}</span>
