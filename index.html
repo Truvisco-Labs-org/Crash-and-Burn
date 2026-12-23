@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#07090d" />
+    <title>Crash 'N' Burn: Redline 2044</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%2307090d'/%3E%3Cpath d='M10 44 22 16h12l-8 20h10L24 52H12z' fill='%23ff7a2a'/%3E%3Cpath d='M34 44 46 16h8L42 44h10L38 56h-8z' fill='%23ffd35a'/%3E%3C/svg%3E" />
+  </head>
+  <body data-screen="title">
+    <canvas id="gl" aria-label="Crash 'N' Burn: Redline 2044 game view"></canvas>
+    <div id="vignette-layer" aria-hidden="true"></div>
+    <div id="scanlines" aria-hidden="true"></div>
+
+    <main id="ui">
+      <!-- ============================================================ TITLE -->
+      <section id="screen-title" class="screen active" aria-label="Title screen">
+        <div class="title-left">
+          <div class="title-kicker"><span class="kicker-line"></span> A FAN-MADE TRIBUTE TO THE 1993 3DO CLASSIC</div>
+          <h1 class="logo" aria-label="Crash 'N' Burn: Redline 2044">
+            <span class="logo-top">CRASH <i>'N'</i> BURN</span>
+            <span class="logo-bottom"><span class="logo-bar"></span>REDLINE <b>2044</b></span>
+          </h1>
+          <p class="title-tag">Six drivers. Thirty tracks. Four armor zones. <em>Win, or burn.</em></p>
+          <nav class="menu" id="title-menu" aria-label="Main menu">
+            <button id="btn-continue-tournament" class="btn primary menu-btn" hidden>
+              <span class="btn-index">01</span>
+              <span class="btn-text"><b>CONTINUE TOURNAMENT</b><small id="continue-sub">EVENT 1 / 30</small></span>
+              <span class="btn-arrow">▸</span>
+            </button>
+            <button id="btn-start-tournament" class="btn primary menu-btn">
+              <span class="btn-index">01</span>
+              <span class="btn-text"><b>START TOURNAMENT</b><small>30 events · upgrades · one champion</small></span>
+              <span class="btn-arrow">▸</span>
+            </button>
+            <button id="btn-rally" class="btn menu-btn">
+              <span class="btn-index">02</span>
+              <span class="btn-text"><b>RALLY ARCADE</b><small>Pick a circuit · 5 events · stock cars</small></span>
+              <span class="btn-arrow">▸</span>
+            </button>
+            <button id="btn-help" class="btn menu-btn">
+              <span class="btn-index">03</span>
+              <span class="btn-text"><b>HOW TO PLAY &amp; SETTINGS</b><small>Controls · weapons · armor · options</small></span>
+              <span class="btn-arrow">▸</span>
+            </button>
+          </nav>
+          <div class="title-champion" id="title-champion" hidden></div>
+          <div class="title-best" id="title-best"></div>
+        </div>
+        <div class="title-right">
+          <div class="hero-card" id="title-hero-card"></div>
+        </div>
+        <footer class="title-footer">
+          <span>REDLINE 2044 · DEATHDROME RACING LEAGUE</span>
+          <span class="footer-mid">TRIBUTE BUILD v1.0 · ALL ASSETS GENERATED IN-ENGINE</span>
+          <span>NOT AFFILIATED WITH CRYSTAL DYNAMICS</span>
+        </footer>
+      </section>
+
+      <!-- ============================================================ DRIVER SELECT -->
+      <section id="screen-driver" class="screen" aria-label="Driver select">
+        <header class="topbar">
+          <div class="crumb"><span class="crumb-step">01</span><span id="driver-crumb-title">CHOOSE YOUR DRIVER</span></div>
+          <button id="btn-driver-back" class="btn small ghost">← BACK</button>
+        </header>
+        <div class="driver-layout">
+          <div class="panel driver-list-panel">
+            <div class="mode-toggle" id="mode-toggle" role="tablist" aria-label="Game mode">
+              <button class="mode-btn" data-mode="tournament" role="tab">TOURNAMENT</button>
+              <button class="mode-btn" data-mode="rally" role="tab">RALLY ARCADE</button>
+            </div>
+            <p class="mode-blurb" id="mode-blurb"></p>
+            <div class="driver-grid" id="driver-grid"></div>
+          </div>
+          <aside class="panel driver-detail" id="driver-detail"></aside>
+        </div>
+        <div class="driver-cta">
+          <span class="driver-cta-note" id="driver-cta-note"></span>
+          <button id="btn-driver-continue" class="btn primary big">CONTINUE <span class="btn-arrow">▸</span></button>
+        </div>
+      </section>
+
+      <!-- ============================================================ RALLY CIRCUIT SELECT -->
+      <section id="screen-rally" class="screen scrim" aria-label="Rally circuit select">
+        <header class="topbar">
+          <div class="crumb"><span class="crumb-step">02</span><span>RALLY ARCADE · CHOOSE CIRCUIT</span></div>
+          <div class="topbar-right">
+            <span class="topbar-driver" id="rally-driver-chip"></span>
+            <button id="btn-rally-back" class="btn small ghost">← DRIVER</button>
+          </div>
+        </header>
+        <div class="rally-head">
+          <h2 class="screen-title">PICK YOUR <span>POISON</span></h2>
+          <p class="screen-sub">Five events per circuit, one driver, no upgrades. Finish on the podium to advance. Win a circuit finale to unlock the next nightmare.</p>
+        </div>
+        <div class="rally-grid" id="rally-grid"></div>
+        <div class="rally-foot" id="rally-foot"></div>
+      </section>
+
+      <!-- ============================================================ BRIEFING -->
+      <section id="screen-briefing" class="screen scrim" aria-label="Track briefing">
+        <header class="topbar">
+          <div class="crumb"><span class="crumb-step" id="briefing-step">EVENT</span><span id="briefing-crumb">BRIEFING</span></div>
+          <button id="btn-briefing-back" class="btn small ghost">← BACK</button>
+        </header>
+        <div class="briefing-layout">
+          <div class="panel briefing-map-panel">
+            <div class="briefing-circuit" id="briefing-circuit"></div>
+            <div class="briefing-map" id="briefing-map"></div>
+            <div class="briefing-stats" id="briefing-stats"></div>
+          </div>
+          <div class="briefing-col">
+            <div class="panel briefing-main" id="briefing-main"></div>
+            <div class="panel briefing-rivals" id="briefing-rivals"></div>
+          </div>
+          <div class="briefing-col briefing-col-side">
+            <div class="panel briefing-notes" id="briefing-notes"></div>
+            <div class="briefing-actions" id="briefing-actions"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================================================ RACE / HUD -->
+      <section id="screen-race" class="screen" aria-label="Race">
+        <div id="hud">
+          <div id="damage-vignette"></div>
+          <div class="dmg-dir dmg-front" data-dir="front"></div>
+          <div class="dmg-dir dmg-rear" data-dir="rear"></div>
+          <div class="dmg-dir dmg-left" data-dir="left"></div>
+          <div class="dmg-dir dmg-right" data-dir="right"></div>
+          <div id="speed-lines"></div>
+          <div id="cockpit-frame" aria-hidden="true">
+            <div class="cp-pillar cp-left"></div>
+            <div class="cp-pillar cp-right"></div>
+            <div class="cp-dash">
+              <div class="cp-dash-glow"></div>
+              <div class="cp-dash-vent"></div>
+              <div id="cockpit-wheel">
+                <svg viewBox="0 0 200 200" aria-hidden="true">
+                  <circle cx="100" cy="100" r="86" fill="none" stroke="#161a22" stroke-width="22" />
+                  <circle cx="100" cy="100" r="86" fill="none" stroke="#3a4252" stroke-width="3" />
+                  <circle cx="100" cy="100" r="62" fill="none" stroke="#0c0e13" stroke-width="6" />
+                  <circle cx="100" cy="100" r="46" fill="#0d1016" stroke="#2b3240" stroke-width="4" />
+                  <rect x="14" y="88" width="172" height="24" rx="8" fill="#141821" stroke="#2b3240" stroke-width="2" />
+                  <rect x="88" y="14" width="24" height="172" rx="8" fill="#141821" stroke="#2b3240" stroke-width="2" />
+                  <rect x="90" y="72" width="20" height="56" rx="6" fill="#ff7a2a" />
+                  <circle cx="100" cy="100" r="18" fill="#1a1f29" stroke="#ff7a2a" stroke-width="3" />
+                  <text x="100" y="106" text-anchor="middle" font-size="18" font-weight="700" fill="#fff4df" font-family="Bebas Neue, Impact, sans-serif">44</text>
+                </svg>
+              </div>
+            </div>
+          </div>
+
+          <div class="hud-tl">
+            <div class="hud-block pos-block">
+              <div class="hud-label">POSITION</div>
+              <div class="pos-value"><span id="hud-pos">6</span><span id="hud-pos-suffix">TH</span><span id="hud-pos-total">/ 6</span></div>
+            </div>
+            <div class="hud-block lap-block">
+              <div class="hud-row"><span class="hud-label">LAP</span><span class="hud-val" id="hud-lap">1/3</span></div>
+              <div class="hud-row"><span class="hud-label">TIME</span><span class="hud-val mono" id="hud-time">00:00.000</span></div>
+              <div class="hud-row"><span class="hud-label">BEST LAP</span><span class="hud-val mono" id="hud-best">--:--.---</span></div>
+            </div>
+            <div class="hud-trackline"><span class="chip" id="hud-mode-tag">TOURNAMENT</span><span id="hud-track-name">TRACK</span></div>
+            <div class="hud-standings" id="hud-standings"></div>
+          </div>
+
+          <div class="hud-tr">
+            <div class="minimap">
+              <svg id="minimap-svg" viewBox="0 0 200 104" preserveAspectRatio="xMidYMid meet">
+                <path id="minimap-glow" d="" class="mm-glow" />
+                <path id="minimap-path" d="" class="mm-path" />
+                <g id="minimap-dots"></g>
+              </svg>
+              <div class="minimap-label"><span>TRACK MAP</span><span id="hud-cam-mode">CHASE CAM</span></div>
+            </div>
+            <div id="hud-surface" class="hud-surface"></div>
+          </div>
+
+          <div class="hud-bl armor-panel">
+            <div class="hud-label armor-title">ARMOR <span id="armor-total">100%</span></div>
+            <div class="armor-layout">
+              <div class="armor-center">
+                <div class="armor-core-icon">◈</div>
+                <div class="armor-core-label">4-WAY</div>
+              </div>
+              <div class="armor-zone" data-zone="front"><span class="armor-zone-val">100</span><span class="armor-zone-name">FRONT</span></div>
+              <div class="armor-zone" data-zone="left"><span class="armor-zone-val">100</span><span class="armor-zone-name">LEFT</span></div>
+              <div class="armor-zone" data-zone="right"><span class="armor-zone-val">100</span><span class="armor-zone-name">RIGHT</span></div>
+              <div class="armor-zone" data-zone="rear"><span class="armor-zone-val">100</span><span class="armor-zone-name">REAR</span></div>
+            </div>
+          </div>
+
+          <div class="hud-bc">
+            <div id="hud-controls-hint" class="controls-hint">
+              <b>W / ↑</b> THROTTLE · <b>S / ↓</b> BRAKE · <b>A D</b> STEER · <b>SPACE</b> FIRE · <b>SHIFT</b> NITRO · <b>Q E</b> WEAPON · <b>C</b> CAMERA · <b>P</b> PAUSE
+            </div>
+            <div id="speed-cluster" class="speed-cluster">
+              <div class="speed-main"><span id="hud-speed">000</span><span class="speed-unit">KM/H</span></div>
+              <div class="gear-box"><span class="hud-label">GEAR</span><span id="hud-gear">N</span></div>
+              <div class="speed-bars">
+                <div class="speed-bar"><div id="hud-speed-fill"></div></div>
+                <div class="nitro-row"><span class="nitro-label">NITRO</span><div class="nitro-bar"><div id="hud-nitro-fill"></div></div><span id="hud-nitro-pct">100%</span></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="hud-br weapons-panel">
+            <div class="weapon-slot" data-weapon="gun" data-key="1">
+              <span class="weapon-key">1</span>
+              <span class="weapon-name">VULCAN MG</span>
+              <span class="weapon-ammo">140</span>
+            </div>
+            <div class="weapon-slot" data-weapon="energy" data-key="2">
+              <span class="weapon-key">2</span>
+              <span class="weapon-name">PULSE LASER</span>
+              <span class="weapon-ammo">22</span>
+            </div>
+            <div class="weapon-slot" data-weapon="missile" data-key="3">
+              <span class="weapon-key">3</span>
+              <span class="weapon-name">ODIN MISSILE</span>
+              <span class="weapon-ammo">4</span>
+            </div>
+            <div class="weapon-slot" data-weapon="mine" data-key="4">
+              <span class="weapon-key">4</span>
+              <span class="weapon-name">HEAV MINE</span>
+              <span class="weapon-ammo">4</span>
+            </div>
+            <div class="weapon-hint">Q / E CYCLE · CLICK TO SELECT · SPACE TO FIRE</div>
+          </div>
+
+          <div id="race-banner" class="race-banner">
+            <div id="banner-title">GET READY</div>
+            <div id="banner-sub"></div>
+          </div>
+          <div id="lock-reticle" class="lock-reticle">
+            <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
+            <div class="lock-info"><span id="lock-label">TARGET</span><span id="lock-dist">0M</span></div>
+          </div>
+          <div id="hud-ticker" class="hud-ticker"><span class="ticker-dot"></span><span id="hud-ticker-text"></span></div>
+          <div id="hud-pit-hint" class="pit-hint">PIT AHEAD ▸ KEEP RIGHT TO SERVICE</div>
+          <div id="pit-overlay" class="pit-overlay">
+            <div id="pit-title">PIT SERVICE</div>
+            <div class="pit-row"><span>REPAIR</span><div class="pit-bar"><div id="pit-repair-fill"></div></div><span id="pit-repair-pct">0%</span></div>
+            <div class="pit-row"><span>REARM</span><div class="pit-bar"><div id="pit-ammo-fill"></div></div><span id="pit-ammo-pct">0%</span></div>
+          </div>
+          <button id="btn-hud-pause" class="hud-pause" title="Pause (P or Esc)" aria-label="Pause">Ⅱ</button>
+        </div>
+      </section>
+
+      <!-- ============================================================ RESULTS -->
+      <section id="screen-results" class="screen scrim" aria-label="Race results">
+        <div class="results-wrap" id="results-wrap"></div>
+      </section>
+
+      <!-- ============================================================ SHOP -->
+      <section id="screen-shop" class="screen scrim shop-scrim" aria-label="Floyd's Auto Shop">
+        <header class="topbar">
+          <div class="crumb"><span class="crumb-step">SHOP</span><span>FLOYD'S AUTO SHOP</span></div>
+          <div class="topbar-right">
+            <div class="cash-chip"><span class="cash-label">CASH</span><span id="shop-cash">$0</span></div>
+            <button id="btn-shop-next" class="btn small primary">NEXT EVENT →</button>
+          </div>
+        </header>
+        <div class="shop-layout">
+          <div class="panel shop-main">
+            <div class="shop-head">
+              <div>
+                <h2 class="screen-title">FLOYD'S <span>AUTO SHOP</span></h2>
+                <p class="screen-sub">"I don't ask what happened to the car. I just ask how much you've got." — Floyd</p>
+              </div>
+              <div class="shop-points" id="shop-points"></div>
+            </div>
+            <div class="shop-tabs" id="shop-tabs"></div>
+            <div class="shop-body" id="shop-body"></div>
+          </div>
+          <aside class="panel shop-side" id="shop-side"></aside>
+        </div>
+      </section>
+    </main>
+
+    <!-- ============================================================ MODALS -->
+    <div id="modal-help" class="modal" role="dialog" aria-modal="true" aria-label="How to play and settings">
+      <div class="modal-card help-card">
+        <button class="modal-close" data-close="help" aria-label="Close">✕</button>
+        <div class="modal-kicker">FIELD MANUAL · REV 2044</div>
+        <h2 class="screen-title">HOW TO <span>PLAY</span></h2>
+        <div class="help-grid">
+          <div class="help-col">
+            <h3>THE JOB</h3>
+            <p>Finish in the <b>top three</b> to advance. Wreck rivals to earn cash and points. Break the lap record for a bonus. In <b>Tournament</b> mode you have 30 events across six circuits, three continues and Floyd's Auto Shop between races. In <b>Rally Arcade</b> you pick any circuit and drive stock cars through five events with no upgrades.</p>
+            <h3>ARMOR &amp; PIT STOPS</h3>
+            <p>Your car has <b>four armor zones</b>: front, rear, left and right. Any zone that reaches zero destroys the car. Missiles and bullets hit the <b>rear</b>; gunfire from behind and mines hit the <b>front</b>; wall and side impacts hit the <b>left</b> or <b>right</b>. During the race, pull to the right in the <b>PIT zone</b> (marked by signs before the start/finish straight) to enter the pit lane. Lift off the throttle to finish repairs, then hold throttle to leave fast. Pit stops repair armor and reload every weapon.</p>
+            <h3>SURFACES</h3>
+            <p>Oil, water, mud, ice, steel grates and glass all change grip, drag and top speed. Watch the surface warning in the corner of the HUD and brake early when it is slick.</p>
+          </div>
+          <div class="help-col">
+            <h3>CONTROLS</h3>
+            <table class="key-table">
+              <tr><td><kbd>W</kbd> / <kbd>↑</kbd></td><td>Throttle</td></tr>
+              <tr><td><kbd>S</kbd> / <kbd>↓</kbd></td><td>Brake</td></tr>
+              <tr><td><kbd>A</kbd> <kbd>D</kbd> / <kbd>←</kbd> <kbd>→</kbd></td><td>Steer left / right</td></tr>
+              <tr><td><kbd>SPACE</kbd></td><td>Fire selected weapon (hold for guns)</td></tr>
+              <tr><td><kbd>SHIFT</kbd></td><td>Nitro boost (needs throttle)</td></tr>
+              <tr><td><kbd>Q</kbd> <kbd>E</kbd> / <kbd>1</kbd>–<kbd>4</kbd></td><td>Cycle / select weapon</td></tr>
+              <tr><td><kbd>C</kbd></td><td>Toggle chase / cockpit camera</td></tr>
+              <tr><td><kbd>P</kbd> / <kbd>ESC</kbd></td><td>Pause</td></tr>
+            </table>
+            <h3>WEAPONS</h3>
+            <ul class="help-weapons">
+              <li><b>Vulcan MG</b> — rapid tracer fire, short range, deep ammo belt.</li>
+              <li><b>Pulse Laser</b> — slower beam, strong damage at medium range.</li>
+              <li><b>Odin Missile</b> — needs a lock, homes in, hits the rear zone. A hard late swerve can juke it.</li>
+              <li><b>Heav Mine</b> — drops behind you. You are immune to your own mine.</li>
+            </ul>
+            <p class="help-tip">Yellow drones patrol the track. Scrap them for bonus cash and points.</p>
+          </div>
+        </div>
+        <div class="settings-grid">
+          <div class="setting-row"><div><b>MUSIC</b><span>Synthwave soundtrack</span></div><button class="toggle" id="toggle-music">ON</button></div>
+          <div class="setting-row"><div><b>SFX</b><span>Engines, weapons, impacts</span></div><button class="toggle" id="toggle-sfx">ON</button></div>
+          <div class="setting-row"><div><b>DEFAULT CAMERA</b><span>Chase or cockpit view</span></div><button class="toggle" id="toggle-view">CHASE</button></div>
+          <div class="setting-row"><div><b>GRAPHICS</b><span>High adds bloom, shader sky, more pixels</span></div><button class="toggle" id="toggle-quality">HIGH</button></div>
+          <div class="setting-row danger"><div><b>RESET PROGRESS</b><span>Erase records, unlocks, champion and tournament</span></div><button class="btn small ghost" id="btn-reset-save">RESET</button></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="modal-pause" class="modal" role="dialog" aria-modal="true" aria-label="Paused">
+      <div class="modal-card pause-card">
+        <div class="modal-kicker">RACE CONTROL</div>
+        <h2 class="screen-title">PAUSED</h2>
+        <div class="pause-track" id="pause-track"></div>
+        <div class="pause-actions">
+          <button id="btn-pause-resume" class="btn primary big">RESUME RACE <span class="btn-arrow">▸</span></button>
+          <button id="btn-pause-restart" class="btn">RESTART EVENT</button>
+          <button id="btn-pause-quit" class="btn ghost">QUIT TO TITLE</button>
+        </div>
+        <div class="pause-controls">
+          <span><kbd>W</kbd> throttle</span><span><kbd>S</kbd> brake</span><span><kbd>A</kbd><kbd>D</kbd> steer</span><span><kbd>SPACE</kbd> fire</span><span><kbd>SHIFT</kbd> nitro</span><span><kbd>Q</kbd><kbd>E</kbd> weapon</span><span><kbd>C</kbd> camera</span>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" role="status"></div>
+    <div id="loading" class="loading"><div class="loading-inner"><div class="loading-logo">CRASH 'N' BURN <b>REDLINE 2044</b></div><div class="loading-bar"><div></div></div><div class="loading-text">WARMING TIRES…</div></div></div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

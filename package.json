@@ -1,0 +1,24 @@
+{
+  "name": "crash-n-burn-redline-2044",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A browser-based 3D combat racing game inspired by Crash 'N' Burn (1993).",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5173",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4173",
+    "playtest": "node scripts/playtest.mjs"
+  },
+  "dependencies": {
+    "@fontsource/bebas-neue": "^5.3.1",
+    "@fontsource/chakra-petch": "^5.3.1",
+    "@fontsource/rajdhani": "^5.3.1",
+    "@fontsource/share-tech-mono": "^5.3.1",
+    "three": "^0.188.0"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.1",
+    "vite": "^8.4.5"
+  }
+}

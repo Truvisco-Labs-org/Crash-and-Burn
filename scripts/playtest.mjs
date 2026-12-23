@@ -1,0 +1,623 @@
+// End-to-end playtest for Crash 'N' Burn: Redline 2044.
+// Drives the real game in headless Chrome with keyboard and mouse input, checks
+// progression and saves, and writes screenshots into public/screenshots/.
+//
+// Usage: npm run playtest            (full run; takes several minutes)
+//        node scripts/playtest.mjs quick   (boot + UI + one race + shop only)
+
+import { chromium } from 'playwright-core';
+import fs from 'node:fs';
+
+const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const URL = 'http://127.0.0.1:5173/';
+const KEY = 'cnb_redline_save_v1';
+const SHOTS = 'public/screenshots';
+const QUICK = process.argv.includes('quick');
+const LATE = process.argv.includes('late');
+const ONLY3 = process.argv.includes('s3');
+const ONLY45 = process.argv.includes('s45');
+const DIAG = Boolean(process.env.DIAG);
+fs.mkdirSync(SHOTS, { recursive: true });
+
+const checks = [];
+function check(name, cond, detail = '') {
+  checks.push({ name, pass: Boolean(cond), detail });
+  console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${detail ? `  — ${detail}` : ''}`);
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function fullUpgradeSave(overrides = {}) {
+  const base = {
+    settings: { music: false, sfx: false, quality: 'high', viewMode: 'chase', lastDriver: 'druger', tutorialSeen: true },
+    records: {},
+    rally: { unlocked: [true, true, true, true, false, false], completed: [] },
+    tournament: null,
+    champion: null,
+    stats: { races: 0, wins: 0, kills: 0, bestLap: null },
+  };
+  return { ...base, ...overrides };
+}
+function tournamentSave(over = {}) {
+  const ids = ['fang', 'druger', 'tasman', 'max', 'klaw', 'rocker'];
+  const standings = {};
+  ids.forEach((id, i) => { standings[id] = { points: [310, 240, 205, 170, 130, 95][i], kills: 6, wins: 3 }; });
+  return fullUpgradeSave({
+    tournament: {
+      driverId: 'druger', trackIndex: 0, cash: 0, points: 0, continues: 3,
+      upgrades: { guns: 0, energy: 0, missiles: 0, hazards: 0, armor: 0, special: 0 },
+      standings: Object.fromEntries(ids.map((id) => [id, { points: 0, kills: 0, wins: 0 }])),
+      kills: 0, wins: 0, lastFinish: null, createdAt: Date.now(),
+      ...over,
+    },
+  });
+}
+
+function rallyProgressSave() {
+  const completed = [];
+  ['crash-course', 'whiplash', 'shockwave'].forEach((id) => { for (let i = 0; i < 5; i++) completed.push(`${id}-${i}`); });
+  for (let i = 0; i < 4; i++) completed.push(`firestorm-${i}`);
+  return fullUpgradeSave({ rally: { unlocked: [true, true, true, true, false, false], completed } });
+}
+
+const browser = await chromium.launch({
+  executablePath: CHROME,
+  headless: true,
+  args: ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist', '--autoplay-policy=no-user-gesture-required'],
+});
+
+async function openGame(seedSave = null) {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
+  const page = await context.newPage();
+  if (seedSave) {
+    await page.addInitScript(({ key, save }) => {
+      if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(save));
+    }, { key: KEY, save: seedSave });
+  }
+  const logs = [];
+  page.on('console', (m) => { if (m.type() === 'error') logs.push(`[console.error] ${m.text()}`); });
+  page.on('pageerror', (e) => logs.push(`[pageerror] ${e.message} @ ${(e.stack || '').split('\n')[1]?.trim() || ''}`));
+  await page.goto(URL, { waitUntil: 'load' });
+  await page.waitForFunction(() => Boolean(window.__cnb), null, { timeout: 20000 });
+  await page.waitForFunction(() => !document.getElementById('loading'), null, { timeout: 10000 }).catch(() => {});
+  await sleep(600);
+  return { context, page, logs };
+}
+
+async function shot(page, name, quality = 82) {
+  await page.screenshot({ path: `${SHOTS}/${name}`, type: 'jpeg', quality });
+}
+async function stateOf(page) {
+  return page.evaluate(() => {
+    const st = window.__cnb.state;
+    const r = st.race;
+    const p = r?.player;
+    const o = st.lastOutcome;
+    return {
+      screen: st.screen, mode: st.mode, paused: st.paused, driverId: st.driverId,
+      phase: r?.phase, pAlive: p?.alive, pS: p?.s, pSpeed: p?.speed, pD: p?.d,
+      cameraMode: r?.cameraMode, inPit: r?.inPit, repair: r?.pitRepair, rearm: r?.pitAmmo,
+      armor: p ? { ...p.armor.zones } : null, ammo: r ? { ...r.ammo } : null, nitro: r?.nitro,
+      raceTime: r?.raceTime, pausedRace: r?.paused, lock: r?.lockTarget ? (r.lockTarget.driver?.name || r.lockTarget.id) : null,
+      outcome: o ? {
+        podium: o.podium, advanced: o.advanced, champion: o.champion, canContinue: o.canContinue,
+        eliminated: o.eliminated, breakout: o.circuitComplete, sessionContinues: o.sessionContinues, canRetry: o.canRetry,
+        unlockedCircuit: o.unlockedCircuit, nextTrack: o.nextTrack,
+        position: o.result.position, destroyed: o.result.destroyed, finished: o.result.finished, time: o.result.time,
+        bestLap: o.result.bestLap, recordBroken: o.result.recordBroken, kills: o.result.kills,
+        payout: o.payout, headline: document.querySelector('.results-headline-text')?.textContent || '',
+        actions: [...document.querySelectorAll('.results-actions .btn')].map((b) => b.dataset.action),
+      } : null,
+      save: JSON.parse(localStorage.getItem('cnb_redline_save_v1') || 'null'),
+    };
+  });
+}
+
+// ------------------------------------------------------------------ Driving bot
+// Uses only real keyboard input. style: 'racer' (throttle, fire, nitro, missiles, mines, pit, jukes)
+// or 'wreck' (throttle + steer into the right wall until destroyed).
+async function driveRace(page, { style = 'racer', maxMs = 110000, tag = 'race', onTick = null, wantPit = true } = {}) {
+  const held = new Set();
+  const setKey = async (code, on) => {
+    if (on && !held.has(code)) { held.add(code); await page.keyboard.down(code); }
+    else if (!on && held.has(code)) { held.delete(code); await page.keyboard.up(code); }
+  };
+  const releaseAll = async () => { for (const k of [...held]) await setKey(k, false); };
+
+  await page.waitForFunction(() => ['racing', 'finishing', 'wrecked', 'ended'].includes(window.__cnb.state.race?.phase), null, { timeout: 15000 });
+  const t0 = Date.now();
+  let laneKey = null;
+  let laneUntil = 0;
+  let laneTarget = 0;
+  let jukeUntil = 0;
+  let nextLaneChange = Date.now() + 1800;
+  let nextMissile = Date.now() + 4200;
+  let pitPhase = 'none';
+  let pitDone = false;
+  let lastBanner = '';
+  let lastTicker = '';
+  let shotsTaken = 0;
+  let nextShotAt = t0 + 7500;
+  let maxSpeed = 0;
+  let sawPit = false;
+  let tickCount = 0;
+  let lastDiagAt = 0;
+  let pitCount = 0;
+  let timeInPit = 0;
+  let lastLoopAt = Date.now();
+  let wasInPit = false;
+  const seenTickers = [];
+  await page.evaluate(() => { window.__pt = { lastBanner: '', lastTicker: '', banners: [], tickers: [] }; }).catch(() => {});
+
+  while (Date.now() - t0 < maxMs) {
+    const s = await page.evaluate(() => {
+      const st = window.__cnb.state;
+      const r = st.race;
+      if (!r) return null;
+      const p = r.player;
+      const tr = r.track;
+      const hw = tr.halfWidth;
+      const t = ((p.s / tr.length) % 1 + 1) % 1;
+      const inbound = r.missiles.filter((m) => m.target === p && m.owner !== p).map((m) => ({ gap: m.s - p.s, d: m.d }));
+      const tgt = r.lockTarget;
+      const zones = p.armor.zones;
+      const pt = window.__pt;
+      const banner = r.el?.banner?.classList.contains('show') ? `${r.el.bannerTitle?.textContent} | ${r.el.bannerSub?.textContent}` : '';
+      const ticker = r.el?.ticker?.classList.contains('show') ? r.el.tickerText?.textContent : '';
+      if (banner && banner !== pt.lastBanner) { pt.banners.push(banner); pt.lastBanner = banner; }
+      if (ticker && ticker !== pt.lastTicker) { pt.tickers.push(ticker); pt.lastTicker = ticker; }
+      return {
+        screen: st.screen, phase: r.phase, s: p.s, d: p.d, speed: p.speed, alive: p.alive, finished: p.finished, pos: p.position,
+        armor: { front: Math.round(zones.front), rear: Math.round(zones.rear), left: Math.round(zones.left), right: Math.round(zones.right) },
+        max: p.armor.max, inPit: r.inPit, pitArmed: r.pitArmed, t, hw, pitStart: tr.pitStart, pitEnd: tr.pitEnd,
+        ammo: { ...r.ammo }, nitro: r.nitro, repair: r.pitRepair, rearm: r.pitAmmo, raceTime: r.raceTime,
+        lock: tgt ? { gap: tgt.s - p.s, name: tgt.driver?.name || tgt.id, drone: !!tgt.isDrone } : null,
+        inbound, banner, ticker,
+        racersAlive: r.racers.filter((x) => x.alive).length,
+        rivalsAlive: r.racers.filter((x) => !x.isPlayer && x.alive).length,
+        missilesInFlight: r.missiles.length,
+      };
+    });
+    if (!s) break;
+    if (s.screen === 'results' || s.phase === 'ended') break;
+    const now = Date.now();
+    if (s.inPit) timeInPit += now - lastLoopAt;
+    lastLoopAt = now;
+    if (s.inPit && !wasInPit) pitCount++;
+    wasInPit = s.inPit;
+    maxSpeed = Math.max(maxSpeed, s.speed);
+    if (DIAG && now - lastDiagAt > 3500) {
+      lastDiagAt = now;
+      console.log(`  [diag ${((now - t0) / 1000).toFixed(1)}s] pos=${s.pos} t=${((s.s / (await page.evaluate(() => window.__cnb.state.race.track.length))) % 1).toFixed(2)} d=${s.d.toFixed(1)} v=${s.speed.toFixed(0)} armor=${JSON.stringify(s.armor)}/${Math.round(s.max)} ammo=${Math.round(s.ammo.gun)}/${Math.round(s.ammo.missile)} nitro=${s.nitro.toFixed(1)} inPit=${s.inPit} rivalsAlive=${s.rivalsAlive} lock=${s.lock ? s.lock.name + '@' + s.lock.gap.toFixed(0) : '-'} ticker="${s.ticker}"`);
+    }
+    if (s.banner && s.banner !== lastBanner) { lastBanner = s.banner; if (onTick) await onTick('banner', s.banner, s); }
+    if (s.ticker && s.ticker !== lastTicker) { lastTicker = s.ticker; seenTickers.push(s.ticker); if (onTick) await onTick('ticker', s.ticker, s); }
+
+    if (s.phase !== 'racing') {
+      await releaseAll();
+      await sleep(90);
+      continue;
+    }
+
+    if (onTick && await onTick('tick', null, s)) { /* callback handled */ }
+
+    if (style === 'wreck') {
+      await setKey('KeyW', true);
+      await setKey('KeyD', true);
+      await sleep(70);
+      continue;
+    }
+
+    // Screenshots: one mid-race action shot, plus a pit shot when relevant.
+    if (shotsTaken === 0 && now >= nextShotAt) {
+      shotsTaken = 1;
+      await shot(page, `${tag}-action.jpg`);
+    }
+    if (s.inPit && s.repair > 0.35 && s.rearm > 0.35 && shotsTaken < 2) {
+      shotsTaken = 2;
+      await shot(page, `${tag}-pit.jpg`);
+    }
+
+    const lowZone = Math.min(s.armor.front, s.armor.rear, s.armor.left, s.armor.right) / s.max;
+    const inPitWindow = s.t > s.pitStart - 0.01 && s.t < s.pitStart + 0.04;
+    const needPit = wantPit && !pitDone && !s.inPit && (lowZone < 0.4 || (s.ammo.gun <= 28 && s.ammo.energy <= 4 && s.ammo.missile <= 0)) && s.t > s.pitStart - 0.02 && s.t < s.pitStart + 0.05 && s.pitArmed;
+
+    if (s.inPit) {
+      if (pitPhase !== 'inside') { pitPhase = 'inside'; sawPit = true; }
+      await setKey('KeyA', false); await setKey('KeyD', false); await setKey('Space', false); await setKey('ShiftLeft', false);
+      await setKey('KeyW', s.repair >= 0.995 && s.rearm >= 0.995);
+    } else {
+      pitPhase = 'done';
+      await setKey('KeyW', true);
+      await setKey('Space', true);
+      await setKey('ShiftLeft', s.nitro > 0.6 && !inPitWindow);
+
+      const danger = s.inbound.find((m) => m.gap < 26 && m.gap > 3);
+      let wantKey = null;
+      if (needPit && s.d < s.hw * 0.46) {
+        wantKey = 'KeyD';
+      } else if (danger && now > jukeUntil - 10) {
+        if (now >= jukeUntil) {
+          const away = s.d >= 0 ? 'KeyA' : 'KeyD';
+          laneKey = away; jukeUntil = now + 900; nextLaneChange = now + 1600;
+        }
+        wantKey = laneKey;
+      } else if (needPit) {
+        wantKey = 'KeyD';
+      } else if (now > jukeUntil) {
+        // Hold a lane near the middle so the car does not drift into the right wall or the pit lane.
+        if (now > nextLaneChange) {
+          laneTarget = [-2.6, -0.4, 1.4][Math.floor(Math.random() * 3)];
+          nextLaneChange = now + 1600 + Math.random() * 1800;
+        }
+        if (s.d < laneTarget - 0.7) wantKey = 'KeyD';
+        else if (s.d > laneTarget + 0.7) wantKey = 'KeyA';
+      }
+      await setKey('KeyA', wantKey === 'KeyA');
+      await setKey('KeyD', wantKey === 'KeyD');
+
+      if (s.lock && s.ammo.missile >= 1 && now > nextMissile && s.lock.gap > 10 && s.lock.gap < 96) {
+        nextMissile = now + 3200;
+        await page.keyboard.press('Digit3');
+        await sleep(40);
+        await setKey('Space', true);
+        await sleep(90);
+        await page.keyboard.press('Digit1');
+      }
+      if (s.ammo.mine >= 1 && now > nextMissile + 1400 && s.pos > 1) {
+        const chaserNear = await page.evaluate(() => {
+          const r = window.__cnb.state.race; const p = r.player;
+          return r.racers.some((o) => o !== p && o.alive && !o.inPit && p.s - o.s > 3 && p.s - o.s < 22);
+        });
+        if (chaserNear) {
+          await page.keyboard.press('Digit4');
+          await sleep(40);
+          await setKey('Space', true);
+          await sleep(90);
+          await page.keyboard.press('Digit1');
+          nextMissile = now + 2500;
+        }
+      }
+    }
+    await sleep(70);
+    tickCount++;
+  }
+  await releaseAll();
+  await page.waitForFunction(() => window.__cnb.state.screen === 'results', null, { timeout: 12000 }).catch(() => {});
+  await sleep(450);
+  const meta = await page.evaluate(() => {
+    const r = window.__cnb.state.race;
+    return {
+      banners: window.__pt?.banners || [], tickers: window.__pt?.tickers || [],
+      racers: r ? r.racers.map((x) => ({ name: x.driver.name, alive: x.alive, finished: x.finished, pos: x.position, s: Math.round(x.s), killsD: x.killsDriver, killsC: x.killsChampion, killsDrone: x.killsDrone, laps: x.completedLaps })) : [],
+      lapTimes: r ? r.lapTimes.map((t) => +t.toFixed(2)) : [],
+      playerArmor: r ? Object.fromEntries(Object.entries(r.player.armor.zones).map(([k, v]) => [k, Math.round(v)])) : null,
+    };
+  });
+  const s = await stateOf(page);
+  if (DIAG) console.log(`  [diag end] pitCount=${pitCount} timeInPit=${(timeInPit / 1000).toFixed(1)}s lapTimes=${JSON.stringify(meta.lapTimes)} racers=${JSON.stringify(meta.racers)}\n  playerArmor=${JSON.stringify(meta.playerArmor)}`);
+  return { ...s, elapsed: (Date.now() - t0) / 1000, maxSpeed, sawPit, pitCount, timeInPit: timeInPit / 1000, lapTimes: meta.lapTimes, racers: meta.racers, banners: meta.banners, tickers: meta.tickers };
+}
+
+// ================================================================== SCENARIO 1: boot, menus, first tournament race, shop, reload
+console.log('\n=== SCENARIO 1: boot, help, tournament race 1, shop, reload ===');
+if (!LATE) {
+  const { context, page, logs } = await openGame();
+  await sleep(1300);
+  check('title screen visible', await page.evaluate(() => document.body.dataset.screen === 'title'));
+  check('start tournament button visible', await page.isVisible('#btn-start-tournament'));
+  await shot(page, '01-title.jpg');
+
+  // Help modal.
+  await page.click('#btn-help');
+  await sleep(350);
+  check('help modal opens', await page.evaluate(() => document.getElementById('modal-help').classList.contains('open')));
+  await shot(page, '02-help.jpg');
+  // Toggle quality to performance and back, verify persisted setting.
+  await page.click('#toggle-quality');
+  await sleep(150);
+  check('quality toggles to performance', await page.evaluate(() => JSON.parse(localStorage.getItem('cnb_redline_save_v1')).settings.quality === 'performance'));
+  await page.click('#toggle-quality');
+  await sleep(150);
+  check('quality toggles back to high', await page.evaluate(() => JSON.parse(localStorage.getItem('cnb_redline_save_v1')).settings.quality === 'high'));
+  await page.keyboard.press('Escape');
+  await sleep(250);
+  check('Escape closes help modal', await page.evaluate(() => !document.getElementById('modal-help').classList.contains('open')));
+
+  // Driver select.
+  await page.click('#btn-start-tournament');
+  await page.waitForFunction(() => document.body.dataset.screen === 'driver');
+  await sleep(700);
+  check('driver screen shows 6 drivers', (await page.locator('#driver-grid .driver-card').count()) === 6);
+  await page.click('.driver-card[data-driver="fang"]');
+  await sleep(450);
+  check('selecting Fang updates detail panel', (await page.textContent('#driver-detail .dd-name')).trim() === 'FANG');
+  await shot(page, '03-driver-select.jpg');
+  await page.click('.driver-card[data-driver="druger"]');
+  await sleep(400);
+  await page.click('#btn-driver-continue');
+  await page.waitForFunction(() => document.body.dataset.screen === 'briefing');
+  await sleep(700);
+  check('briefing screen for event 1', (await page.textContent('#briefing-step')).trim() === 'EVENT 1 / 30');
+  check('briefing track name', (await page.textContent('.briefing-track-name')).trim() === 'RUST BELT RUN');
+  await shot(page, '04-briefing.jpg');
+
+  // Start race.
+  await page.click('#btn-start-race');
+  await page.waitForFunction(() => Boolean(window.__cnb.state.race), null, { timeout: 8000 });
+  await sleep(900);
+  await shot(page, '05-countdown.jpg');
+  check('countdown phase active', await page.evaluate(() => window.__cnb.state.race.phase === 'countdown'));
+
+  // Pause via P during countdown, verify frozen, resume via button.
+  await page.keyboard.press('KeyP');
+  await sleep(350);
+  check('P opens pause modal', await page.evaluate(() => document.getElementById('modal-pause').classList.contains('open')));
+  const cdA = await page.evaluate(() => window.__cnb.state.race.countdown);
+  await sleep(400);
+  const cdB = await page.evaluate(() => window.__cnb.state.race.countdown);
+  check('countdown frozen while paused', Math.abs(cdA - cdB) < 0.001, `countdown ${cdA.toFixed(2)} -> ${cdB.toFixed(2)}`);
+  await shot(page, '06-pause.jpg');
+  await page.click('#btn-pause-resume');
+  await sleep(220);
+  check('resume closes pause modal', await page.evaluate(() => !document.getElementById('modal-pause').classList.contains('open') && !window.__cnb.state.paused));
+
+  await page.waitForFunction(() => window.__cnb.state.race.phase === 'racing', null, { timeout: 8000 });
+  await sleep(250);
+  const goBanner = await page.evaluate(() => ({ title: document.getElementById('banner-title').textContent, cls: document.getElementById('race-banner').className }));
+  check('BURN! banner shows when the race starts', goBanner.title === 'BURN!' && goBanner.cls.includes('go'), `${goBanner.title} / ${goBanner.cls}`);
+  await sleep(150);
+  // Camera toggle to cockpit and back.
+  await page.keyboard.press('KeyC');
+  await sleep(650);
+  check('C switches to cockpit camera', await page.evaluate(() => window.__cnb.state.race.cameraMode === 'cockpit' && document.getElementById('hud').classList.contains('cockpit')));
+  await shot(page, '07-cockpit.jpg');
+  await page.keyboard.press('KeyC');
+  await sleep(500);
+  check('C switches back to chase camera', await page.evaluate(() => window.__cnb.state.race.cameraMode === 'chase'));
+
+  // Drive the race with the bot.
+  const race1 = await driveRace(page, { style: 'racer', tag: 'race1', maxMs: 115000 });
+  check('race 1 reaches results', race1.screen === 'results' && Boolean(race1.outcome), `elapsed ${race1.elapsed.toFixed(1)}s, max ${race1.maxSpeed.toFixed(0)} u/s`);
+  check('race 1 player finished on podium', race1.outcome?.finished && !race1.outcome?.destroyed && race1.outcome?.position <= 3, `P${race1.outcome?.position}, time ${race1.outcome?.time?.toFixed(2)}s, kills ${race1.outcome?.kills?.drivers?.length}`);
+  check('race 1 shows lap and FINISH banners', race1.banners.some((b) => b.startsWith('LAP 2')) && race1.banners.some((b) => b.startsWith('FINISH')), race1.banners.slice(0, 8).join(' / '));
+  check('race 1 tickers include missile / hits or lap callouts', race1.tickers.length > 0, race1.tickers.slice(0, 6).join(' | '));
+  await shot(page, '08-results.jpg');
+  if (race1.outcome?.podium) {
+    const sv = race1.save;
+    check('win advances tournament to event 2', sv.tournament?.trackIndex === 1, `trackIndex=${sv.tournament?.trackIndex}`);
+    check('payout banked in tournament cash', sv.tournament?.cash >= 2000, `cash=${sv.tournament?.cash}`);
+    check('record saved for track', typeof sv.records?.['crash-course-0']?.lap === 'number', `lap=${sv.records?.['crash-course-0']?.lap}`);
+    check('race 1 outcome has shop action', race1.outcome.actions.includes('shop'), race1.outcome.actions.join(','));
+
+    // Shop.
+    await page.click('.results-actions [data-action="shop"]');
+    await page.waitForFunction(() => document.body.dataset.screen === 'shop');
+    await sleep(700);
+    check('shop opens with cash', (await page.textContent('#shop-cash')).startsWith('$'));
+    const cashBefore = await page.evaluate(() => window.__cnb.getSave().tournament.cash);
+    await shot(page, '09-shop.jpg');
+    // Buy first gun tier.
+    const buyBtn = page.locator('#btn-buy-upgrade');
+    if (await buyBtn.count()) {
+      await buyBtn.click();
+      await sleep(350);
+      const afterBuy = await page.evaluate(() => { const t = window.__cnb.getSave().tournament; return { cash: t.cash, guns: t.upgrades.guns }; });
+      check('buying a gun upgrade deducts cash', afterBuy.cash === cashBefore - 700 && afterBuy.guns === 1, `cash ${cashBefore} -> ${afterBuy.cash}, guns ${afterBuy.guns}`);
+      await shot(page, '10-shop-upgraded.jpg');
+    } else {
+      check('buy button present', false, 'no #btn-buy-upgrade');
+    }
+    await page.click('.shop-tab[data-cat="energy"]');
+    await sleep(250);
+    check('shop tab switch works', (await page.textContent('.shop-cat-head h3')).includes('ENERGY'));
+    // Next event briefing.
+    await page.click('#btn-shop-next');
+    await page.waitForFunction(() => document.body.dataset.screen === 'briefing');
+    await sleep(600);
+    check('shop next goes to event 2 briefing', (await page.textContent('#briefing-step')).trim() === 'EVENT 2 / 30' && (await page.textContent('.briefing-track-name')).trim() === 'NEON OVERPASS');
+    await shot(page, '11-briefing-event2.jpg');
+
+    // Save survives reload.
+    await page.reload({ waitUntil: 'load' });
+    await page.waitForFunction(() => Boolean(window.__cnb), null, { timeout: 20000 });
+    await sleep(1000);
+    const sv2 = await page.evaluate(() => window.__cnb.getSave());
+    check('save survives reload (cash, upgrade, event)', sv2.tournament?.trackIndex === 1 && sv2.tournament?.upgrades?.guns === 1 && sv2.tournament?.cash === cashBefore - 700);
+    check('title shows Continue Tournament after reload', await page.isVisible('#btn-continue-tournament'));
+    await shot(page, '12-title-continue.jpg');
+    await page.click('#btn-continue-tournament');
+    await page.waitForFunction(() => document.body.dataset.screen === 'briefing');
+    await sleep(500);
+    check('Continue resumes event 2 briefing', (await page.textContent('#briefing-step')).trim() === 'EVENT 2 / 30');
+  }
+  check('no console or page errors in scenario 1', logs.length === 0, logs.slice(0, 6).join(' || '));
+  await context.close();
+}
+
+// ================================================================== SCENARIO 2: failure, continue, restart, exit
+if (!QUICK && !LATE) {
+  console.log('\n=== SCENARIO 2: wreck, continue, pause restart ===');
+  {
+    const { context, page, logs } = await openGame(tournamentSave({
+      trackIndex: 1, cash: 4500, points: 58, continues: 3,
+      upgrades: { guns: 1, energy: 0, missiles: 0, hazards: 0, armor: 0, special: 0 },
+      lastFinish: 1,
+      standings: { fang: { points: 12, kills: 1, wins: 0 }, druger: { points: 58, kills: 5, wins: 1 }, tasman: { points: 18, kills: 2, wins: 0 }, max: { points: 3, kills: 0, wins: 0 }, klaw: { points: 6, kills: 1, wins: 0 }, rocker: { points: 2, kills: 0, wins: 0 } },
+    }));
+    await sleep(900);
+    await page.click('#btn-continue-tournament');
+    await page.waitForFunction(() => document.body.dataset.screen === 'briefing');
+    await sleep(500);
+    // Pause while on the grid, then restart from pause (tests the restart button).
+    await page.click('#btn-start-race');
+    await page.waitForFunction(() => Boolean(window.__cnb.state.race));
+    await sleep(500);
+    const raceIdBefore = await page.evaluate(() => { window.__raceRef = window.__cnb.state.race; return true; });
+    await page.keyboard.press('KeyP');
+    await sleep(250);
+    await page.click('#btn-pause-restart');
+    await sleep(800);
+    check('pause restart creates a fresh race in countdown', await page.evaluate(() => window.__cnb.state.race && window.__cnb.state.race !== window.__raceRef && window.__cnb.state.race.phase === 'countdown'));
+
+    // Wreck run: throttle into the right wall, no firing.
+    await page.waitForFunction(() => window.__cnb.state.race.phase === 'racing', null, { timeout: 8000 });
+    const wreck = await driveRace(page, { style: 'wreck', tag: 'wreck', maxMs: 90000 });
+    check('wreck run ends in results', wreck.screen === 'results' && Boolean(wreck.outcome), `elapsed ${wreck.elapsed.toFixed(1)}s`);
+    check('wrecked player is classified not finished / not podium', wreck.outcome?.destroyed === true && wreck.outcome?.finished === false && wreck.outcome?.podium === false, `P${wreck.outcome?.position}, destroyed=${wreck.outcome?.destroyed}`);
+    check('failure offers a continue', wreck.outcome?.canContinue === true && wreck.outcome?.actions.includes('continue'), wreck.outcome?.actions.join(','));
+    await shot(page, '13-wrecked-results.jpg');
+    const before = wreck.save.tournament?.continues;
+    await page.click('.results-actions [data-action="continue"]');
+    await page.waitForFunction(() => document.body.dataset.screen === 'briefing');
+    await sleep(500);
+    const sv = await page.evaluate(() => window.__cnb.getSave());
+    check('continue decrements continues and keeps event', sv.tournament?.continues === before - 1 && sv.tournament?.trackIndex === 1, `continues ${before} -> ${sv.tournament?.continues}`);
+    check('continue keeps cash and upgrades', sv.tournament?.cash === 4500 && sv.tournament?.upgrades?.guns === 1);
+
+    // Quit to title from pause keeps tournament saved.
+    await page.click('#btn-start-race');
+    await page.waitForFunction(() => window.__cnb.state.race?.phase === 'racing', null, { timeout: 10000 });
+    await sleep(300);
+    await page.keyboard.press('KeyP');
+    await sleep(250);
+    await page.click('#btn-pause-quit');
+    await page.waitForFunction(() => document.body.dataset.screen === 'title');
+    await sleep(500);
+    const sv2 = await page.evaluate(() => window.__cnb.getSave());
+    check('quit to title keeps active tournament', Boolean(sv2.tournament) && await page.isVisible('#btn-continue-tournament'));
+    check('no console or page errors in scenario 2', logs.length === 0, logs.slice(0, 6).join(' || '));
+    await context.close();
+  }
+}
+
+// ================================================================== SCENARIO 3: championship run
+if (!QUICK && !ONLY45) {
+  console.log('\n=== SCENARIO 3: championship run (events 29 and 30) ===');
+  {
+    const seed = tournamentSave({
+      trackIndex: 28, cash: 12000, points: 420, continues: 1, lastFinish: 1,
+      upgrades: { guns: 3, energy: 3, missiles: 3, hazards: 3, armor: 3, special: 3 },
+      standings: { fang: { points: 300, kills: 8, wins: 3 }, druger: { points: 420, kills: 22, wins: 9 }, tasman: { points: 282, kills: 7, wins: 2 }, max: { points: 255, kills: 6, wins: 2 }, klaw: { points: 205, kills: 5, wins: 1 }, rocker: { points: 160, kills: 4, wins: 1 } },
+      kills: 22, wins: 9,
+    });
+    const { context, page, logs } = await openGame(seed);
+    await sleep(900);
+    await page.click('#btn-continue-tournament');
+    await page.waitForFunction(() => document.body.dataset.screen === 'briefing');
+    await sleep(600);
+    check('injected save resumes at EVENT 29 / 30', (await page.textContent('#briefing-step')).trim() === 'EVENT 29 / 30');
+    check('event 29 track is EVENT HORIZON', (await page.textContent('.briefing-track-name')).trim() === 'EVENT HORIZON');
+    check('briefing grid shows pole after win', (await page.textContent('#briefing-stats')).includes('P1 / 6'));
+    await page.click('#btn-start-race');
+    const r29 = await driveRace(page, { style: 'racer', tag: 'r29', maxMs: 125000 });
+    check('event 29 reaches results', r29.screen === 'results' && Boolean(r29.outcome), `elapsed ${r29.elapsed.toFixed(1)}s, max ${r29.maxSpeed.toFixed(0)} u/s, P${r29.outcome?.position}, alive=${!r29.outcome?.destroyed}`);
+    check('event 29 podium advances to event 30', Boolean(r29.outcome?.podium) && r29.save.tournament?.trackIndex === 29, `P${r29.outcome?.position}, trackIndex=${r29.save.tournament?.trackIndex}`);
+    if (r29.outcome?.podium) {
+      await page.click('.results-actions [data-action="shop"]');
+      await page.waitForFunction(() => document.body.dataset.screen === 'shop');
+      await sleep(600);
+      check('maxed tier shows fully upgraded state', (await page.textContent('#shop-body')).includes('FULLY UPGRADED'));
+      await page.click('#btn-shop-next');
+      await page.waitForFunction(() => document.body.dataset.screen === 'briefing');
+      await sleep(600);
+      check('event 30 briefing is THE LAST BURN', (await page.textContent('#briefing-step')).trim() === 'EVENT 30 / 30' && (await page.textContent('.briefing-track-name')).trim() === 'THE LAST BURN');
+      await page.click('#btn-start-race');
+      const r30 = await driveRace(page, { style: 'racer', tag: 'r30', maxMs: 125000 });
+      check('event 30 reaches results', r30.screen === 'results' && Boolean(r30.outcome), `elapsed ${r30.elapsed.toFixed(1)}s, P${r30.outcome?.position}`);
+      check('event 30 podium crowns champion', r30.outcome?.champion === true && r30.outcome?.headline.includes('CHAMPION'), `headline="${r30.outcome?.headline}", P${r30.outcome?.position}`);
+      if (r30.outcome?.champion) {
+        check('champion saved and tournament cleared', r30.save.champion?.driverId === 'druger' && r30.save.tournament === null, `champion=${JSON.stringify(r30.save.champion)}`);
+        check('champion result offers title return', r30.outcome.actions.includes('title'));
+        await shot(page, '14-champion.jpg');
+        await page.click('.results-actions [data-action="title"]');
+        await page.waitForFunction(() => document.body.dataset.screen === 'title');
+        await sleep(900);
+        check('title shows reigning champion', await page.evaluate(() => !document.getElementById('title-champion').hidden && document.getElementById('title-champion').textContent.includes('CHAMPION')));
+        await shot(page, '15-title-champion.jpg');
+      }
+    }
+    check('no console or page errors in scenario 3', logs.length === 0, logs.slice(0, 6).join(' || '));
+    await context.close();
+  }
+}
+
+if (!QUICK && !ONLY3) {
+  // ================================================================== SCENARIO 4: rally arcade flow
+  console.log('\n=== SCENARIO 4: rally arcade flow ===');
+  {
+    const seed = fullUpgradeSave({ settings: { music: false, sfx: false, quality: 'high', viewMode: 'chase', lastDriver: 'druger', tutorialSeen: true } });
+    const { context, page, logs } = await openGame(seed);
+    await sleep(800);
+    await page.click('#btn-rally');
+    await page.waitForFunction(() => document.body.dataset.screen === 'driver');
+    await sleep(600);
+    check('rally opens driver select in rally mode', await page.evaluate(() => window.__cnb.state.mode === 'rally' && document.querySelector('.mode-btn[data-mode="rally"]').classList.contains('active')));
+    await shot(page, '16-driver-rally.jpg');
+    await page.click('#btn-driver-continue');
+    await page.waitForFunction(() => document.body.dataset.screen === 'rally');
+    await sleep(700);
+    check('rally circuit board lists 6 circuits', (await page.locator('#rally-grid .circuit-card').count()) === 6);
+    check('Wasteland and Deathdrome start locked', await page.evaluate(() => document.querySelector('.circuit-card[data-circuit="4"]').dataset.locked === 'true' && document.querySelector('.circuit-card[data-circuit="5"]').dataset.locked === 'true'));
+    await shot(page, '17-rally-circuits.jpg');
+    await page.click('.circuit-card[data-circuit="4"]');
+    await sleep(350);
+    check('locked circuit refuses entry', await page.evaluate(() => document.body.dataset.screen === 'rally' && document.getElementById('toast').classList.contains('show')));
+    await page.click('.circuit-card[data-circuit="0"]');
+    await page.waitForFunction(() => document.body.dataset.screen === 'briefing');
+    await sleep(600);
+    check('rally briefing is EVENT 1 / 5 on RUST BELT RUN', (await page.textContent('#briefing-step')).trim() === 'EVENT 1 / 5' && (await page.textContent('.briefing-track-name')).trim() === 'RUST BELT RUN');
+    await page.click('#btn-start-race');
+    const rr = await driveRace(page, { style: 'racer', tag: 'rally1', maxMs: 120000 });
+    check('rally race reaches results', rr.screen === 'results' && Boolean(rr.outcome), `elapsed ${rr.elapsed.toFixed(1)}s, P${rr.outcome?.position}, kills ${rr.outcome?.kills?.drivers?.length}`);
+    check('rally podium advances session to event 2', rr.outcome?.sessionContinues === true && rr.outcome?.nextTrack === 'NEON OVERPASS', `P${rr.outcome?.position}, next=${rr.outcome?.nextTrack}`);
+    check('rally save records cleared event', Boolean(rr.save.rally.completed.includes('crash-course-0')), `completed=${rr.save.rally.completed.join(',')}`);
+    await shot(page, '18-rally-results.jpg');
+    if (rr.outcome?.sessionContinues) {
+      await page.click('.results-actions [data-action="next-rally"]');
+      await page.waitForFunction(() => document.body.dataset.screen === 'briefing');
+      await sleep(600);
+      check('next rally event briefing loaded', (await page.textContent('#briefing-step')).trim() === 'EVENT 2 / 5' && (await page.textContent('.briefing-track-name')).trim() === 'NEON OVERPASS');
+    }
+    check('no console or page errors in scenario 4', logs.length === 0, logs.slice(0, 6).join(' || '));
+    await context.close();
+  }
+
+  // ================================================================== SCENARIO 5: Firestorm finale unlock
+  console.log('\n=== SCENARIO 5: Firestorm finale unlocks Wasteland ===');
+  {
+    const { context, page, logs } = await openGame(rallyProgressSave());
+    await sleep(800);
+    await page.click('#btn-rally');
+    await page.waitForFunction(() => document.body.dataset.screen === 'driver');
+    await sleep(450);
+    await page.click('#btn-driver-continue');
+    await page.waitForFunction(() => document.body.dataset.screen === 'rally');
+    await sleep(650);
+    await page.click('.circuit-card[data-circuit="3"]');
+    await page.waitForFunction(() => document.body.dataset.screen === 'briefing');
+    await sleep(600);
+    check('Firestorm resumes at its finale (INFERNO LOOP)', (await page.textContent('#briefing-step')).trim() === 'EVENT 5 / 5' && (await page.textContent('.briefing-track-name')).trim() === 'INFERNO LOOP');
+    await page.click('#btn-start-race');
+    const rf = await driveRace(page, { style: 'racer', tag: 'firestorm', maxMs: 130000 });
+    check('Firestorm finale reaches results', rf.screen === 'results' && Boolean(rf.outcome), `elapsed ${rf.elapsed.toFixed(1)}s, P${rf.outcome?.position}, destroyed=${rf.outcome?.destroyed}`);
+    check('1st place in Firestorm finale unlocks Wasteland', rf.outcome?.position === 1 && rf.outcome?.unlockedCircuit === 'WASTELAND' && rf.save.rally.unlocked[4] === true, `P${rf.outcome?.position}, ${rf.outcome?.unlockedCircuit}`);
+    await shot(page, '19-rally-unlock.jpg');
+    if (rf.outcome?.unlockedCircuit) {
+      await page.click('.results-actions [data-action="circuits"]');
+      await page.waitForFunction(() => document.body.dataset.screen === 'rally');
+      await sleep(700);
+      check('Wasteland card is unlocked on the circuit board', await page.evaluate(() => document.querySelector('.circuit-card[data-circuit="4"]').dataset.locked === 'false'));
+      check('Deathdrome still locked', await page.evaluate(() => document.querySelector('.circuit-card[data-circuit="5"]').dataset.locked === 'true'));
+      await shot(page, '20-rally-wasteland-unlocked.jpg');
+    }
+    check('no console or page errors in scenario 5', logs.length === 0, logs.slice(0, 6).join(' || '));
+    await context.close();
+  }
+}
+
+console.log('\n=== SUMMARY ===');
+const failed = checks.filter((c) => !c.pass);
+console.log(`${checks.length - failed.length}/${checks.length} checks passed`);
+if (failed.length) { console.log('FAILED:'); failed.forEach((f) => console.log(` - ${f.name} ${f.detail ? `(${f.detail})` : ''}`)); }
+await browser.close();
+process.exit(failed.length ? 1 : 0);

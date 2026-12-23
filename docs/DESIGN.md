@@ -1,0 +1,254 @@
+# Design: Crash 'N' Burn: Redline 2044
+
+This document describes what the game is, how it plays, and how it is built. For the research on the original 1993 game, see [RESEARCH.md](RESEARCH.md). For test results, see [PLAYTEST.md](PLAYTEST.md).
+
+## 1. Goals
+
+- Bring the core loop of Crystal Dynamics' **Crash 'N' Burn** (3DO, 1993) to the browser: arcade racing and vehicle combat in one continuous loop.
+- Keep the original's identity: six drivers and cars, 30 tracks in six circuits, four armor zones, limited weapon ammo, an optional pit stop, a shop between events, and a 2044 Deathdrome attitude.
+- Modernise what the original did weakly: real collisions, distinct handling per car, results that explain every point and dollar, visible progress, and a readable UI.
+- Run on a normal desktop browser with no install. Use only three.js and Vite at runtime; generate all 3D geometry, textures and sound in code. The only image assets are the six driver portraits.
+
+## 2. Modes
+
+### Tournament (main mode)
+
+- 30 events: six circuits of five tracks, in order from Crash Course to Deathdrome.
+- Every driver starts with the same stock car (top speed 68 units, 100 armor, stock weapons). Your driver only changes the paint, the car body and your name on the board.
+- Each race is **3 laps** against five AI rivals. Finish in the **top three** to advance.
+- After a podium you visit **Floyd's Auto Shop** and spend winnings on upgrades, then move to the next event.
+- Finish on the podium in event 30 to be crowned **Champion of Redline 2044**. The title screen then shows the reigning champion.
+- **Continues:** you start with three. If you finish off the podium or get wrecked, you can spend one Continue to retry the event. Cash, upgrades and points stay. If you have no Continues left, the tournament ends. You can also retire at any time.
+- Progress saves after every race, every purchase and every settings change.
+
+### Rally Arcade
+
+- Pick any unlocked circuit, then pick any driver. Each circuit is a session of **five events** with **stock cars** and no upgrades.
+- Rally cars use driver-specific stats (see section 3), so each driver drives differently.
+- Finish in the top three to advance to the next event in the circuit. Finish off the podium and the session ends; you can retry the event or go back to the circuit board.
+- Cleared events stay cleared. A cleared circuit shows as `n/5`.
+- Crash Course, Whiplash, Shockwave and Firestorm are open from the start.
+- Win the **Firestorm finale (Inferno Loop)** in **1st place** to unlock **Wasteland**.
+- Win the **Wasteland finale (Aurora Abyss)** in **1st place** to unlock **Deathdrome**.
+- Payouts in Rally are not banked into a tournament. Points and kills still count for the results screen and career stats.
+
+### Event flow
+
+```
+Title → Driver select → (Rally: circuit select) → Briefing → Race (3 laps)
+      → Results → Tournament: Shop → Briefing (next event) / Champion → Title
+                → Rally: next event Briefing / circuit board
+```
+
+The Briefing screen shows the track map, circuit and track name, surface conditions, lap record, your grid slot, the Track Champion, the six-car grid and the rules.
+
+## 3. Drivers and cars
+
+| Driver | Car | Strength | Top speed (Rally) | Accel | Handling | Armor | Firepower |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Fang | Hammerhead | Firepower | 64.0 | 1.18 | 0.87 | 1.20 | 1.18 |
+| Druger | Vortex | Speed | 73.5 | 0.88 | 1.12 | 0.86 | 0.98 |
+| Tasman Twix | Caretaker | Balance | 71.0 | 0.97 | 1.03 | 1.08 | 1.02 |
+| Max Amillion | Assassin | Speed | 76.0 | 0.84 | 0.98 | 0.80 | 0.95 |
+| Klaw | Sniper | Balance | 70.0 | 1.03 | 1.04 | 0.96 | 1.08 |
+| Rocker | Flatliner | Firepower | 68.8 | 1.10 | 0.97 | 1.06 | 1.10 |
+
+- Speed on the HUD is track speed × 4.22 km/h, so a stock Tournament car (68 units) shows about 287 km/h.
+- Each car has a distinct procedural 3D body: Fang's bull bar and blower, Druger's low canopy and twin tail fins, Tasman's roof lightbar, Max's long wedge and huge wing, Klaw's roof railgun, Rocker's exposed blower and side pipes. All have spinning and steering wheels, underglow, and exhaust flames while accelerating hard or using nitro.
+- In Tournament, a rival's AI top speed is normalised so every driver gets a fair fight: `(63.6 + skill×2.1 + champion×0.85) × (1 + circuit×0.011 + event×0.0012) + track×0.12`. Circuit and event numbers make late events slightly faster.
+- Each race has one **Track Champion** (★), chosen from the five rivals. Wrecking the champion pays **$1,000** and **16 points**.
+- Grid slots: a new tournament starts with the player in **P4** (slot 4). After a race, your slot equals your previous finishing place minus one, so a win puts you on **pole**.
+
+## 4. Circuits and tracks
+
+| # | Circuit | Subtitle | Surfaces | Width | Bank gain | Hill range | Rally unlock |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | Crash Course | Sunset Scrapyard | oil, water | 12.6 | 40 | 6.5 | open |
+| 2 | Whiplash | Red Mesa Quarry | mud, oil | 12.1 | 44 | 10 | open |
+| 3 | Shockwave | Drowned Breakwater | water, mud | 12.3 | 42 | 8.5 | open |
+| 4 | Firestorm | Volcanic Foundry | oil, steel | 11.7 | 46 | 12 | open |
+| 5 | Wasteland | Frozen Toxic Badlands | ice, water | 11.3 | 44 | 10 | 1st in Firestorm finale |
+| 6 | Deathdrome | Orbital Championship Arena | glass, ice | 10.9 | 50 | 13 | 1st in Wasteland finale |
+
+Each circuit has five named tracks (30 in total), for example Crash Course has Rust Belt Run, Neon Overpass, Scrapyard Sprint, Dockyard Detour and Skyline Shakedown; Deathdrome ends with The Last Burn.
+
+### Track generation (`src/track.js`)
+
+- A track is a closed Catmull-Rom loop generated from a seed built from the track ID, so every track is identical on every load.
+- The loop is sampled into 560 evenly spaced frames. Each frame stores position (`pos`), tangent, banked right and up vectors, curvature and surface type.
+- Hills use layered sine waves with a circuit-specific amplitude. Banked turns are driven by curvature and the circuit bank gain. Width comes from the circuit.
+- **Surface zones** (two per track from the circuit's pool) replace the road surface for a stretch of the lap: grip, top speed and drag change, and the road material and HUD warning follow.
+- A **pit lane** runs on the right side before the start/finish straight. The HUD shows a pit hint when you approach it.
+- `getTrack()` caches built tracks, so restarting an event or returning to it is fast.
+- Racing happens in **track space**: `s` is distance along the loop and `d` is lateral offset. The car is always on the road, like the original guided racer. Steering moves `d` and curves the car's yaw. Curvature adds a gentle outward slide that grows on low-grip surfaces, so slick zones push you wide.
+
+### World generation (`src/world.js`, `src/worldArt.js`)
+
+- Each circuit has a theme: dusk city, red canyon, storm-lashed coast, volcanic foundry, frozen badlands and neon orbit.
+- A theme sets the procedural sky shader (sun disc, glow, clouds, stars, aurora), fog, exposure, hemisphere light, key light, rim light, ground material, scenery, ambient particles and environment intensity.
+- Scenery is built from the track's frames: walls and barriers, lamp posts, gantries, billboards, terrain, city blocks, rock spires, ocean, lava craters, ice, orbital structures, and themed particle effects (dust, rain with lightning, embers, snow).
+- The race scene uses a `RoomEnvironment` PMREM map for reflections.
+- Race cars use a softer paint response (`tame`) than showroom cars. The race sun is strong; this keeps clearcoat highlights from blowing out under bloom.
+
+## 5. Race rules
+
+### Racing model
+
+- Fixed-step simulation (60 Hz steps with an accumulator, capped catch-up) in `Race.update`.
+- **Throttle / brake:** acceleration falls with speed; braking is strong. Off-road is impossible; barriers stop you.
+- **Steering:** moves lateral offset `d` with inertia. Steering rate, lateral speed and grip come from the car's handling stat and the surface. A hard late swerve can juke a homing missile.
+- **Walls:** hitting a barrier at speed, or grinding along it with the wheel turned into it, takes armor damage from that side, costs speed and starts a short impact cooldown. Continuous grinding is a real penalty.
+- **Nitro:** needs throttle and nitro fuel. It boosts top speed by 26–45% depending on upgrades, changes the camera FOV and flames, and drains fuel. Fuel refills in the pit.
+- **Slipstream:** none. Catching a rival means faster lines, nitro or weapons.
+- **AI rivals:** drive a racing line at a per-driver pace, change lanes to avoid crowding, fire guns and lasers in range, launch missiles on a lock, drop mines behind, and pit when heavily damaged. A mild rubber-band adjusts an AI's pace by about ±5% depending on its gap to the player. A wrecked rival is out of the race. Rivals' armor is scaled by circuit, track and skill, with a bonus for the Track Champion.
+- **Drones:** small armored rollers that patrol the road. They can be scrapped for $100 and 1 point. They are not racers and do not count toward finishing order.
+
+### Armor and wrecks
+
+- Every car has four armor zones: **front, rear, left, right**. The HUD shows each zone as a number and a bar; colors move from green to amber to red, and a critical zone warns the player.
+- Any zone at zero destroys the car. A wrecked rival is removed from the road and credited to the attacker (or marked as a wall wreck if no attacker).
+- A wrecked player sees the wreck camera, a WRECKED banner and the results screen with a continue or retry option.
+- Destroyed cars are classified below finishers, in reverse elimination order: the first car out finishes last.
+- Damage directions: bullets and mines hit the rear when fired from behind, the front when you drive into a mine or get shot from the front; missiles hit the rear; wall hits damage the side you touch; explosion splash can hit nearby zones.
+
+### Weapons
+
+| # | Weapon | Stock ammo | Behaviour |
+| --- | --- | --- | --- |
+| 1 | Vulcan MG | 140 rounds | Rapid tracer fire, short range, deep belt. Hold FIRE. |
+| 2 | Pulse Laser | 22 cells | Instant beam, slower rhythm, strong at medium range. |
+| 3 | Odin Missile | 4 rockets | Needs a lock on the car or drone ahead. Homes in and hits the rear zone. A hard swerve can juke it. |
+| 4 | HEAV Mine | 4 mines | Drops behind you. Punishes tailgaters. You are immune to your own mine. |
+
+- Weapons have separate ammo pools. When the selected weapon is empty, firing switches to the next weapon that still has ammo.
+- Ammo is finite. The pit lane reloads every weapon.
+- The lock reticle shows the target name (with ★ for the Track Champion), range in meters, and lock state. The HUD weapon slots show ammo and the selected weapon.
+- Keys: `Q`/`E` cycle, `1`–`4` select, `Space` fires, or click a weapon slot.
+
+### Pit stops
+
+- The pit lane is on the right in the pit zone before the start/finish line. The HUD shows `PIT AHEAD ▸ KEEP RIGHT TO SERVICE` on approach.
+- Keep right to enter. In the pit lane the car's speed is held to the pit limit while service runs.
+- **Lift off the throttle** to let repairs and rearming finish (about three seconds). **Hold throttle** to leave early; you keep whatever percentage was completed.
+- Service restores all four armor zones, refills all weapons and refills nitro.
+- Pit time counts against your race time. Rivals can and do pit when hurt.
+
+## 6. Scoring and economy
+
+| Result | Points | Money (before circuit multiplier) |
+| --- | --- | --- |
+| 1st | 10 | $2,000 |
+| 2nd | 8 | $750 |
+| 3rd | 5 | $500 |
+| 4th | 3 | $0 |
+| 5th | 2 | $0 |
+| 6th | 1 | $0 |
+
+The tables above match `POSITION_POINTS = [10, 8, 5, 3, 2, 1]` and `POSITION_MONEY = [2000, 750, 500, 0, 0, 0]` in `src/data.js`.
+
+- **Kills:** rival $500 / 8 points; Track Champion $1,000 / 16 points; drone $100 / 1 point.
+- **New lap record:** $2,000. A race record is the fastest single lap. Records are stored per track and replace the default target record.
+- **Circuit multiplier:** prize and kill money are multiplied by `1 + 0.35 × circuitIndex` (×1.00 in Crash Course up to ×2.75 in Deathdrome). Points are not multiplied.
+- Tournament standings track points, kills and wins for all six drivers across the 30 events.
+- The results screen itemises position money, kill money, record bonus, circuit multiplier, points earned, points earned by rivals, continues left, lap times, best lap, kills, and the full classification.
+
+### Floyd's Auto Shop
+
+Six categories, four tiers each (tier 0 is stock, included with the car). Upgrades only apply in Tournament.
+
+| Category | Tiers and prices | Effect |
+| --- | --- | --- |
+| Guns | Vulcan Minigun $700 · Hellfire Rotogun $1,600 · 120mm Gauss Gun $3,000 | Damage ×1.30 / 1.65 / 2.05, ammo 175 / 215 / 260 and faster fire |
+| Energy | Twin Laser $700 · Photon Gun $1,600 · Plasma Sun Gun $3,000 | Damage ×1.35 / 1.70 / 2.15, cells 28 / 36 / 46 and faster recharge |
+| Missiles | Odin's Eye $700 · Wild Devil IR $1,600 · Doomsday Missile $3,000 | Damage ×1.35 / 1.72 / 2.15, rockets 6 / 8 / 10 and stronger homing |
+| Hazards | Penetrator Mine $700 · M.A.G. Mine $1,600 · Vortex Mine $3,000 | Mine damage ×1.40 / 1.85 / 2.35, mines 6 / 8 / 11 |
+| Armor | Kevlar Weave $800 · Reactive Plating $1,800 · Regenerative Mesh $3,400 | Armor 125% / 152% / 185% and slow in-race repair (+0.12 / 0.24 / 0.42 per second per zone) |
+| Special | Nitro Boost $650 · Combat Tires $1,500 · Afterburner Rig $2,800 | Nitro tank 3.4 / 4.0 / 4.8 s, boost 32% / 38% / 45%, up to +4.5% top speed and +10% grip |
+
+Maxing all six categories costs $26,850. The shop shows the current tier, the next tier's stats, a before/after preview, what you own, and a "fully upgraded" state. You cannot buy what you cannot afford or a tier without the one before it.
+
+## 7. Presentation
+
+### Screens
+
+- **Title:** live 3D showroom (turntable with the featured driver's car, synthwave sun and ring floor), main menu, featured-driver card, career record line, reigning champion panel, and a Continue Tournament button when a run is active.
+- **Driver select:** all six drivers with portraits, specialties, bios and Rally stats; mode toggle for Tournament / Rally Arcade.
+- **Rally circuit board:** six circuit cards with minimaps, cleared counts, surface chips, lock state and unlock condition.
+- **Briefing:** track map, start corner, record, grid slot, Track Champion, rival grid, field notes and Start Race.
+- **Race HUD:** position, lap, time, best lap, live standings with gaps, minimap with car dots, surface warning, four-zone armor panel, speed, gear, speed bar, nitro bar, four weapon slots, countdown/GO/FINISH banners, lock reticle, ticker, pit hint, pit service overlay, pause button, first-race tutorial hint.
+- **Cockpit view:** steering wheel, pillars and dash overlay, with the same HUD.
+- **Results:** headline, subline, badges (record, unlock, wrecks, champion), action buttons, stat cards and a compact classification table.
+- **Shop:** tabs per category, tier cards, stat preview, cash chip, "NEXT EVENT" button.
+- **Modals:** How to Play & Settings (controls, rules, weapons, music/SFX toggles, default camera, graphics quality, reset progress) and Pause (resume, restart event, quit to title).
+
+### Rendering
+
+- One WebGL renderer (`index.html` canvas `#gl`). A single animation loop in `main.js` renders either the showroom (menus) or the active race.
+- **High quality:** `EffectComposer` → `RenderPass` → `UnrealBloomPass` (strength 0.26, radius 0.4, threshold 1.12) → `OutputPass`, plus the environment map and higher pixel ratio. Bloom is applied to race and results only; the showroom is drawn directly because bloom overexposed it.
+- **Performance:** direct render with no bloom pass, lower pixel ratio, simpler sky.
+- The race world has fog, a sky dome with sun, procedural scenery, particle systems and a moving sun/light setup per theme.
+- Responsive layout for desktop and smaller windows; the UI scales typography and columns.
+
+### Sound (`src/audio.js`)
+
+- Fully synthesised with the Web Audio API. No audio files.
+- An original synthwave track at 106 BPM: Am–F–C–G–Am–F–Dm–E progression, with bass, arpeggio, pad, lead in the later bars, and drums. The music rises in intensity during a race.
+- Synthesised engine loop tied to throttle and speed, weapon fire, laser, missile lock and launch, explosions, hits, armor warnings, pit service, countdown beeps, finish sting, and UI clicks.
+- Music and SFX have independent settings. Audio starts after the first user gesture, as browsers require.
+
+### Save data
+
+- Saved in `localStorage` under `cnb_redline_save_v1`.
+- Contains: settings (music, sfx, quality, default camera, last driver, tutorial seen), per-track lap records, rally progress (`unlocked[6]`, `completed[]`), active tournament (driver, event index, cash, points, standings, kills, wins, continues, upgrades, last finish), champion, and career stats.
+- `mergeSave` sanitises loaded data: unknown drivers, bad upgrade levels, invalid settings and malformed tournament data are repaired or dropped instead of crashing.
+
+## 8. Architecture
+
+| File | Role |
+| --- | --- |
+| `index.html` | All screens, HUD elements, modals, loading overlay; loads `/src/main.js` |
+| `src/main.js` | App shell: renderer, composer/bloom, showroom, save system, menu screens, driver select, rally board, briefing, race lifecycle, results/progression, shop, help/settings, pause, global keys, main loop, `window.__cnb` debug hook |
+| `src/data.js` | Drivers, circuits, tracks names, weapons, upgrades, scoring, surfaces, stats formulas, formatters |
+| `src/track.js` | Seeded procedural track generation, frames, surfaces, pit lane, caching |
+| `src/world.js` | Race scene builder: sky shader, lights, terrain, road mesh, barriers, pit lane visuals, gantries, billboards, theme scenery, particles |
+| `src/worldArt.js` | Canvas textures and scenery builders (sky, buildings, sprites, signs, clouds, etc.) |
+| `src/carModel.js` | Procedural car models, wheels, flames, underglow, drone model; race paint variant |
+| `src/showroom.js` | Title-screen 3D showroom scene |
+| `src/race.js` | Race engine: physics, weapons, missiles, mines, drones, AI, damage, pit lane, camera, HUD updates, banners/tickers, results payload, input, disposal |
+| `src/effects.js` | Particles, explosions, sparks, beams, trails, shockwaves |
+| `src/audio.js` | Web Audio music and sound effects |
+| `src/styles.css` | Complete UI styling, HUD, screens, modals, responsive rules |
+| `scripts/playtest.mjs` | Headless end-to-end playtest with a real-input bot and screenshots |
+
+### Key design points
+
+- **Track-space simulation:** all racing state is in `(s, d)`; the renderer places models on the track's frame. This guarantees cars stay on the road and makes AI, weapons, missiles, mines and drones simple to reason about in the same coordinates.
+- **Race lifecycle:** `main.js` creates one `Race` per event and disposes it when leaving the race/results screens. Geometry, materials and textures are disposed to avoid leaks across events.
+- **Single HUD:** HUD updates are throttled to a fast path (`_updateHudFast`) and only touch DOM nodes that changed. The standings and ticker use curated updates, not full re-renders.
+- **Banners and tickers:** banners are queued by priority; tickers dedupe and cap the queue so messages stay readable.
+- **Data-driven content:** adding a driver, upgrade tier, track name or circuit only needs `src/data.js`; world themes and track shapes pick up the circuit values automatically.
+
+## 9. Controls and settings
+
+| Key | Action |
+| --- | --- |
+| `W` / `↑` | Throttle |
+| `S` / `↓` | Brake |
+| `A` `D` / `←` `→` | Steer left / right |
+| `Space` | Fire the selected weapon (hold for guns) |
+| `Shift` | Nitro boost (needs throttle) |
+| `Q` `E` / `1`–`4` | Cycle / select weapon (or click a slot) |
+| `C` | Toggle chase / cockpit camera |
+| `P` / `Esc` | Pause |
+
+Settings: music on/off, SFX on/off, default camera (chase/cockpit), graphics quality (high/performance), reset progress. Pause menu: resume, restart event, quit to title.
+
+## 10. Deliberate additions and limits
+
+Additions over the original are listed in [RESEARCH.md](RESEARCH.md#deliberate-improvements-over-the-original). Known limits of this build:
+
+- Single player only, offline, no gamepad or touch driving controls.
+- Browser `localStorage` is the only save store; clearing site data erases progress.
+- Procedural tracks are built from seeded loops, so they share a family look within a circuit.
+- All AI use the same driving model with different pace and aggression values.
+- The championship crown is awarded for clearing event 30 on the podium; standings points are tracked and shown throughout, but they do not decide the crown.
