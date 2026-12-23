@@ -104,6 +104,46 @@ async function openGame(seedSave = null) {
 async function shot(page, name, quality = 82) {
   await page.screenshot({ path: `${SHOTS}/${name}`, type: 'jpeg', quality });
 }
+
+// Wreck stability tracking: a wrecked car must keep the same pose, sit on its
+// track frame, point upright along the track and stay inside the wall limit.
+function emptyWreckTrack() {
+  return { ref: null, samples: 0, maxPos: 0, minQuatDot: 1, visible: true, maxErr: 0, minUpDot: 1, maxD: 0, dLimit: 0 };
+}
+function addPose(track, pose) {
+  track.samples++;
+  track.visible = track.visible && pose.visible;
+  track.maxErr = Math.max(track.maxErr, pose.err);
+  track.minUpDot = Math.min(track.minUpDot, pose.upDot);
+  track.maxD = Math.max(track.maxD, Math.abs(pose.d));
+  if (pose.dLimit) track.dLimit = pose.dLimit;
+  if (!track.ref) { track.ref = pose; return; }
+  track.maxPos = Math.max(track.maxPos, Math.hypot(pose.pos[0] - track.ref.pos[0], pose.pos[1] - track.ref.pos[1], pose.pos[2] - track.ref.pos[2]));
+  const dot = Math.abs(pose.quat[0] * track.ref.quat[0] + pose.quat[1] * track.ref.quat[1] + pose.quat[2] * track.ref.quat[2] + pose.quat[3] * track.ref.quat[3]);
+  track.minQuatDot = Math.min(track.minQuatDot, dot);
+}
+function trackResult(t) {
+  return { samples: t.samples, maxPos: t.maxPos, minQuatDot: t.minQuatDot, visible: t.visible, maxErr: t.maxErr, minUpDot: t.minUpDot, dExcess: Math.max(0, t.maxD - t.dLimit) };
+}
+function wreckOk(t) {
+  return t.samples >= 3 && t.maxPos < 0.001 && t.minQuatDot > 0.9999 && t.visible && t.maxErr < 0.01 && t.minUpDot > 0.999 && t.dExcess <= 0.01;
+}
+function wreckDetail(t) {
+  return `samples ${t.samples}, max move ${t.maxPos.toFixed(4)}, min quat dot ${t.minQuatDot.toFixed(4)}, max track-frame error ${t.maxErr.toFixed(4)}, min up dot ${t.minUpDot.toFixed(4)}, past wall limit ${t.dExcess.toFixed(4)}, visible=${t.visible}`;
+}
+const rivalWreckAll = { races: 0, samples: 0, maxPos: 0, minQuatDot: 1, visible: true, maxErr: 0, minUpDot: 1, dExcess: 0 };
+function mergeRivalWreck(track) {
+  const r = trackResult(track);
+  if (!r.samples) return;
+  rivalWreckAll.races++;
+  rivalWreckAll.samples += r.samples;
+  rivalWreckAll.maxPos = Math.max(rivalWreckAll.maxPos, r.maxPos);
+  rivalWreckAll.minQuatDot = Math.min(rivalWreckAll.minQuatDot, r.minQuatDot);
+  rivalWreckAll.visible = rivalWreckAll.visible && r.visible;
+  rivalWreckAll.maxErr = Math.max(rivalWreckAll.maxErr, r.maxErr);
+  rivalWreckAll.minUpDot = Math.min(rivalWreckAll.minUpDot, r.minUpDot);
+  rivalWreckAll.dExcess = Math.max(rivalWreckAll.dExcess, r.dExcess);
+}
 async function stateOf(page) {
   return page.evaluate(() => {
     const st = window.__cnb.state;
@@ -163,6 +203,15 @@ async function driveRace(page, { style = 'racer', maxMs = 110000, tag = 'race', 
   let timeInPit = 0;
   let lastLoopAt = Date.now();
   let wasInPit = false;
+  let prevSteerKey = null;
+  let prev2SteerKey = null;
+  const steerTally = { right: 0, rightOk: 0, left: 0, leftOk: 0 };
+  let maxD = -Infinity, minD = Infinity, maxHW = 0;
+  let lastArmor = null;
+  const rightDots = [];
+  const wreckPoseTrack = emptyWreckTrack();
+  const rivalWreckTrack = emptyWreckTrack();
+  let rivalWreckId = null;
   const seenTickers = [];
   await page.evaluate(() => { window.__pt = { lastBanner: '', lastTicker: '', banners: [], tickers: [] }; }).catch(() => {});
 
@@ -178,6 +227,27 @@ async function driveRace(page, { style = 'racer', maxMs = 110000, tag = 'race', 
       const inbound = r.missiles.filter((m) => m.target === p && m.owner !== p).map((m) => ({ gap: m.s - p.s, d: m.d }));
       const tgt = r.lockTarget;
       const zones = p.armor.zones;
+      const cr = r.camera && r.camera.matrixWorld ? r.camera.matrixWorld.elements : null;
+      const fr = tr.frameAt(p.s);
+      // Dot product of the track's right vector with the camera's screen-right axis.
+      const camRightDot = cr ? fr.right.x * cr[0] + fr.right.y * cr[1] + fr.right.z * cr[2] : 0;
+      // Wreck pose plus how it relates to the track frame at the car's s and d.
+      const poseAt = (rc) => {
+        const g = rc.carModel.group;
+        const wf = tr.frameAt(rc.s);
+        const ex = g.position.x - (wf.pos.x + wf.right.x * rc.d + wf.up.x * 0.03);
+        const ey = g.position.y - (wf.pos.y + wf.right.y * rc.d + wf.up.y * 0.03);
+        const ez = g.position.z - (wf.pos.z + wf.right.z * rc.d + wf.up.z * 0.03);
+        const q = g.quaternion;
+        const upX = 2 * (q.x * q.y - q.w * q.z), upY = 1 - 2 * (q.x * q.x + q.z * q.z), upZ = 2 * (q.y * q.z + q.w * q.x);
+        return { pos: g.position.toArray(), quat: q.toArray(), visible: g.visible, err: Math.hypot(ex, ey, ez), upDot: upX * wf.up.x + upY * wf.up.y + upZ * wf.up.z, d: rc.d, dLimit: tr.halfWidth - 1.55 };
+      };
+      const wreckPose = r.phase === 'wrecked' && p.wreck && p.carModel ? { age: p.wreck.age, ...poseAt(p) } : null;
+      const rivalWrecks = [];
+      for (const rc of r.racers) {
+        if (rc.isPlayer || rc.alive || !rc.wreck || rc.wreck.age < 0.35 || !rc.carModel) continue;
+        rivalWrecks.push({ id: rc.driver.id, ...poseAt(rc) });
+      }
       const pt = window.__pt;
       const banner = r.el?.banner?.classList.contains('show') ? `${r.el.bannerTitle?.textContent} | ${r.el.bannerSub?.textContent}` : '';
       const ticker = r.el?.ticker?.classList.contains('show') ? r.el.tickerText?.textContent : '';
@@ -190,6 +260,8 @@ async function driveRace(page, { style = 'racer', maxMs = 110000, tag = 'race', 
         ammo: { ...r.ammo }, nitro: r.nitro, repair: r.pitRepair, rearm: r.pitAmmo, raceTime: r.raceTime,
         lock: tgt ? { gap: tgt.s - p.s, name: tgt.driver?.name || tgt.id, drone: !!tgt.isDrone } : null,
         inbound, banner, ticker,
+        lv: p.lateralVel, cameraMode: r.cameraMode, rightDot: camRightDot,
+        wreckPose, rivalWrecks,
         racersAlive: r.racers.filter((x) => x.alive).length,
         rivalsAlive: r.racers.filter((x) => !x.isPlayer && x.alive).length,
         missilesInFlight: r.missiles.length,
@@ -203,6 +275,16 @@ async function driveRace(page, { style = 'racer', maxMs = 110000, tag = 'race', 
     if (s.inPit && !wasInPit) pitCount++;
     wasInPit = s.inPit;
     maxSpeed = Math.max(maxSpeed, s.speed);
+    if (s.phase === 'racing') {
+      maxD = Math.max(maxD, s.d); minD = Math.min(minD, s.d); maxHW = s.hw;
+      lastArmor = s.armor;
+      if (s.cameraMode === 'chase' && rightDots.length < 200) rightDots.push(s.rightDot);
+    }
+    if (s.wreckPose && s.wreckPose.age >= 0.35) addPose(wreckPoseTrack, s.wreckPose);
+    for (const rw of s.rivalWrecks || []) {
+      if (!rivalWreckId) rivalWreckId = rw.id;
+      if (rw.id === rivalWreckId) addPose(rivalWreckTrack, rw);
+    }
     if (DIAG && now - lastDiagAt > 3500) {
       lastDiagAt = now;
       console.log(`  [diag ${((now - t0) / 1000).toFixed(1)}s] pos=${s.pos} t=${((s.s / (await page.evaluate(() => window.__cnb.state.race.track.length))) % 1).toFixed(2)} d=${s.d.toFixed(1)} v=${s.speed.toFixed(0)} armor=${JSON.stringify(s.armor)}/${Math.round(s.max)} ammo=${Math.round(s.ammo.gun)}/${Math.round(s.ammo.missile)} nitro=${s.nitro.toFixed(1)} inPit=${s.inPit} rivalsAlive=${s.rivalsAlive} lock=${s.lock ? s.lock.name + '@' + s.lock.gap.toFixed(0) : '-'} ticker="${s.ticker}"`);
@@ -211,6 +293,7 @@ async function driveRace(page, { style = 'racer', maxMs = 110000, tag = 'race', 
     if (s.ticker && s.ticker !== lastTicker) { lastTicker = s.ticker; seenTickers.push(s.ticker); if (onTick) await onTick('ticker', s.ticker, s); }
 
     if (s.phase !== 'racing') {
+      prevSteerKey = null; prev2SteerKey = null;
       await releaseAll();
       await sleep(90);
       continue;
@@ -241,6 +324,7 @@ async function driveRace(page, { style = 'racer', maxMs = 110000, tag = 'race', 
 
     if (s.inPit) {
       if (pitPhase !== 'inside') { pitPhase = 'inside'; sawPit = true; }
+      prevSteerKey = null; prev2SteerKey = null;
       await setKey('KeyA', false); await setKey('KeyD', false); await setKey('Space', false); await setKey('ShiftLeft', false);
       await setKey('KeyW', s.repair >= 0.995 && s.rearm >= 0.995);
     } else {
@@ -270,6 +354,15 @@ async function driveRace(page, { style = 'racer', maxMs = 110000, tag = 'race', 
         if (s.d < laneTarget - 0.7) wantKey = 'KeyD';
         else if (s.d > laneTarget + 0.7) wantKey = 'KeyA';
       }
+      // Verify the held direction key pushes the car the right way: D -> +lateral velocity, A -> -.
+      // s.lv is sampled before this tick's key change, so only count ticks where the same key
+      // was already held for two full intervals.
+      if (prevSteerKey === wantKey && prev2SteerKey === wantKey && Math.abs(s.d) < s.hw - 1.75) {
+        if (wantKey === 'KeyD') { steerTally.right++; if (s.lv > 0.15) steerTally.rightOk++; }
+        else if (wantKey === 'KeyA') { steerTally.left++; if (s.lv < -0.15) steerTally.leftOk++; }
+      }
+      prev2SteerKey = prevSteerKey;
+      prevSteerKey = wantKey;
       await setKey('KeyA', wantKey === 'KeyA');
       await setKey('KeyD', wantKey === 'KeyD');
 
@@ -313,7 +406,10 @@ async function driveRace(page, { style = 'racer', maxMs = 110000, tag = 'race', 
   });
   const s = await stateOf(page);
   if (DIAG) console.log(`  [diag end] pitCount=${pitCount} timeInPit=${(timeInPit / 1000).toFixed(1)}s lapTimes=${JSON.stringify(meta.lapTimes)} racers=${JSON.stringify(meta.racers)}\n  playerArmor=${JSON.stringify(meta.playerArmor)}`);
-  return { ...s, elapsed: (Date.now() - t0) / 1000, maxSpeed, sawPit, pitCount, timeInPit: timeInPit / 1000, lapTimes: meta.lapTimes, racers: meta.racers, banners: meta.banners, tickers: meta.tickers };
+  const rightDot = rightDots.length ? rightDots.reduce((a, b) => a + b, 0) / rightDots.length : 0;
+  mergeRivalWreck(rivalWreckTrack);
+  return { ...s, elapsed: (Date.now() - t0) / 1000, maxSpeed, sawPit, pitCount, timeInPit: timeInPit / 1000, lapTimes: meta.lapTimes, racers: meta.racers, banners: meta.banners, tickers: meta.tickers, steer: steerTally, maxD, minD, hw: maxHW, rightDot, lastArmor,
+    wreckPose: trackResult(wreckPoseTrack) };
 }
 
 // ================================================================== SCENARIO 1: boot, menus, first tournament race, shop, reload
@@ -359,12 +455,36 @@ if (!LATE && !ONLY6) {
   check('briefing track name', (await page.textContent('.briefing-track-name')).trim() === 'RUST BELT RUN');
   await shot(page, '04-briefing.jpg');
 
+  // Soundtrack: every song in the book compiles without errors.
+  const songs = await page.evaluate(async () => {
+    const { SONGS, SONG_IDS } = await import('/src/songs.js');
+    const { compileSong } = await import('/src/soundtrack.js');
+    return SONG_IDS.map((id) => {
+      const c = compileSong(SONGS[id]);
+      return { id, bpm: SONGS[id].bpm, bars: c.total / 16, events: c.steps.reduce((n, st) => n + (st ? st.length : 0), 0) };
+    });
+  });
+  check('all 7 soundtrack songs compile', songs.length === 7 && songs.every((s) => s.bars >= 24 && s.events >= 700) && new Set(songs.map((s) => s.bpm)).size === 7,
+    songs.map((s) => `${s.id} ${s.bpm} BPM ${s.bars} bars ${s.events} events`).join('; '));
+
   // Start race.
   await page.click('#btn-start-race');
   await page.waitForFunction(() => Boolean(window.__cnb.state.race), null, { timeout: 8000 });
   await sleep(900);
   await shot(page, '05-countdown.jpg');
   check('countdown phase active', await page.evaluate(() => window.__cnb.state.race.phase === 'countdown'));
+
+  // Soundtrack: the race switched the band from the title song to the circuit song, and steps keep coming.
+  const musicSnap = () => page.evaluate(() => {
+    const a = window.__cnb.audio;
+    return { track: a.trackId, song: a.band?.song?.id || null, step: a.step, loop: a.band?.loopSteps || 0, gain: a.musicBus?.gain.value ?? 0, state: a.ctx?.state || 'none' };
+  });
+  const musicA = await musicSnap();
+  await sleep(650);
+  const musicB = await musicSnap();
+  const musicAdv = musicB.step >= musicA.step ? musicB.step - musicA.step : musicB.step + musicB.loop - musicA.step;
+  check('race music plays the circuit song', musicB.song === 'crash-course' && musicB.track === 'crash-course' && musicB.loop === 704 && musicAdv >= 3 && musicB.state === 'running' && musicB.gain > 0.45,
+    `song ${musicA.song} -> ${musicB.song}, loop ${musicB.loop}, steps +${musicAdv} in 0.65 s, gain ${musicB.gain.toFixed(3)}, state ${musicB.state}`);
 
   // Pause via P during countdown, verify frozen, resume via button.
   await page.keyboard.press('KeyP');
@@ -399,6 +519,9 @@ if (!LATE && !ONLY6) {
   check('race 1 player finished on podium', race1.outcome?.finished && !race1.outcome?.destroyed && race1.outcome?.position <= 3, `P${race1.outcome?.position}, time ${race1.outcome?.time?.toFixed(2)}s, kills ${race1.outcome?.kills?.drivers?.length}`);
   check('race 1 shows lap and FINISH banners', race1.banners.some((b) => b.startsWith('LAP 2')) && race1.banners.some((b) => b.startsWith('FINISH')), race1.banners.slice(0, 8).join(' / '));
   check('race 1 tickers include missile / hits or lap callouts', race1.tickers.length > 0, race1.tickers.slice(0, 6).join(' | '));
+  const st = race1.steer;
+  check('D steers right and A steers left', st.right >= 5 && st.rightOk / st.right >= 0.9 && st.left >= 5 && st.leftOk / st.left >= 0.9, `D moved right on ${st.rightOk}/${st.right} ticks, A moved left on ${st.leftOk}/${st.left}`);
+  check('track right is screen right in the chase camera', race1.rightDot > 0.75, `mean dot(track right, camera right) = ${race1.rightDot.toFixed(2)}`);
   await shot(page, '08-results.jpg');
   if (race1.outcome?.podium) {
     const sv = race1.save;
@@ -481,6 +604,9 @@ if (!QUICK && !LATE && !ONLY6) {
     await page.waitForFunction(() => window.__cnb.state.race.phase === 'racing', null, { timeout: 8000 });
     const wreck = await driveRace(page, { style: 'wreck', tag: 'wreck', maxMs: 90000 });
     check('wreck run ends in results', wreck.screen === 'results' && Boolean(wreck.outcome), `elapsed ${wreck.elapsed.toFixed(1)}s`);
+    check('holding D runs the car into the right wall', wreck.maxD > wreck.hw - 1.65 && wreck.rightDot > 0.75, `max d ${wreck.maxD.toFixed(1)} (limit ${(wreck.hw - 1.55).toFixed(1)}), screen dot ${wreck.rightDot.toFixed(2)}`);
+    check('right wall hits damage the right armor zone', Boolean(wreck.lastArmor) && wreck.lastArmor.right < wreck.lastArmor.left, `armor F${wreck.lastArmor?.front} R${wreck.lastArmor?.rear} L${wreck.lastArmor?.left} R${wreck.lastArmor?.right}`);
+    check('wrecked player car stays on the track, still and upright', wreckOk(wreck.wreckPose), wreckDetail(wreck.wreckPose));
     check('wrecked player is classified not finished / not podium', wreck.outcome?.destroyed === true && wreck.outcome?.finished === false && wreck.outcome?.podium === false, `P${wreck.outcome?.position}, destroyed=${wreck.outcome?.destroyed}`);
     check('failure offers a continue', wreck.outcome?.canContinue === true && wreck.outcome?.actions.includes('continue'), wreck.outcome?.actions.join(','));
     await shot(page, '13-wrecked-results.jpg');
@@ -680,6 +806,9 @@ if (!QUICK) {
     await g3.context.close();
   }
 }
+
+console.log('\n=== WRECK STABILITY (rival wrecks in all races) ===');
+check('wrecked rival cars stay on the track, still and upright', rivalWreckAll.samples === 0 || wreckOk(rivalWreckAll), rivalWreckAll.samples ? `${rivalWreckAll.races} race(s), ${wreckDetail(rivalWreckAll)}` : 'no rival wreck in this run');
 
 console.log('\n=== SUMMARY ===');
 const failed = checks.filter((c) => !c.pass);

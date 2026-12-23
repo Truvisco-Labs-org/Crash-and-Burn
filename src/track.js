@@ -8,6 +8,14 @@ import { CIRCUITS, SURFACES, getTrackInfo } from './data.js';
 
 const UP = new THREE.Vector3(0, 1, 0);
 const N_SAMPLES = 560;
+const _basisLeft = new THREE.Vector3();
+
+// Rotation basis for oriented props and vehicles: (left, up, tangent).
+// A frame's (right, up, tangent) is left-handed because right = tangent x up,
+// so model +X sits on the driver's left.
+export function frameBasis(matrix, frame) {
+  return matrix.makeBasis(_basisLeft.copy(frame.right).negate(), frame.up, frame.tangent);
+}
 
 function hashString(str) {
   let h = 2166136261 >>> 0;
@@ -167,7 +175,9 @@ export function createTrack(circuitIndex, trackInCircuit) {
     rawCurvature[i] = wrapAngle(b - a) / (8 * ds);
   }
   const curvature = smoothArray(rawCurvature, 6, 2);
-  const rawBank = curvature.map((c) => clamp(c * circuit.bankGain, -0.34, 0.34));
+  // Bank leans into the corner. A positive curvature is a left turn, which lifts
+  // the right edge, so the roll angle is negative toward the right vector.
+  const rawBank = curvature.map((c) => clamp(-c * circuit.bankGain, -0.34, 0.34));
   const bank = smoothArray(rawBank, 10, 2);
   const bankGain = circuit.bankGain;
 
@@ -175,8 +185,10 @@ export function createTrack(circuitIndex, trackInCircuit) {
   const samples = [];
   for (let i = 0; i < N_SAMPLES; i++) {
     const { pos, tangent } = raw[i];
-    const rightBase = new THREE.Vector3().crossVectors(UP, tangent).normalize();
-    const upBase = new THREE.Vector3().crossVectors(tangent, rightBase).normalize();
+    // Driver's right = tangent x up, so +d is screen right in the chase camera.
+    // Note: (right, up, tangent) is left-handed; model bases use (left, up, tangent).
+    const rightBase = new THREE.Vector3().crossVectors(tangent, UP).normalize();
+    const upBase = new THREE.Vector3().crossVectors(rightBase, tangent).normalize();
     const b = bank[i];
     const cb = Math.cos(b);
     const sb = Math.sin(b);

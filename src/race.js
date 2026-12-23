@@ -8,6 +8,7 @@ import {
   computePlayerStats, computeAiTopSpeed, formatTime, getOrdinal,
 } from './data.js';
 import { buildRaceScene } from './world.js';
+import { frameBasis } from './track.js';
 import { createCarModel, createDroneModel, animateCarWheels, setCarFlames } from './carModel.js';
 import { Effects } from './effects.js';
 
@@ -55,6 +56,7 @@ export class Race {
     this.driver = opts.driver;
     this.upgrades = { ...DEFAULT_UPGRADES, ...(opts.upgrades || {}) };
     this.audio = opts.audio;
+    this.audio?.setMusicTrack?.(this.circuit?.id || 'title');
     this.onFinish = opts.onFinish;
     this.onPauseRequest = opts.onPauseRequest || null;
     this.trackIndex = opts.trackIndex ?? 0;
@@ -123,7 +125,6 @@ export class Race {
     this.missiles = [];
     this.mines = [];
     this.drones = [];
-    this.wrecks = [];
     this._weaponClicks = [];
     this.frameCount = 0;
     this.nitroTrailTimer = 0;
@@ -821,14 +822,15 @@ export class Race {
       if (p.speed > maxSpeed) p.speed = Math.max(maxSpeed, p.speed - 48 * dt);
       p.speed = clamp(p.speed, 0, Math.max(maxSpeed, p.speed));
 
-      // Steering & lateral inertia.
+      // Steering & lateral inertia. +1 steers right (+d, screen right): D goes right, A goes left.
       const steerTarget = (input.right ? 1 : 0) - (input.left ? 1 : 0);
       this.steerInput += (steerTarget - this.steerInput) * Math.min(1, dt * (7.5 + 5 * surf.grip));
       const speedFactor = 0.38 + 0.62 * Math.min(1, p.speed / 60);
       const maxLat = 14.2 * this.stats.handling * surf.grip * speedFactor * (wantNitro ? 0.86 : 1);
       const response = 3.2 + surf.grip * 6.6;
       p.lateralVel += (steerTarget * maxLat - p.lateralVel) * Math.min(1, dt * response);
-      const slide = -f.curvature * p.speed * p.speed * 0.032 * (1.2 - surf.grip);
+      // Positive curvature is a left turn, so the outward slide pushes toward +d (right).
+      const slide = f.curvature * p.speed * p.speed * 0.032 * (1.2 - surf.grip);
       p.d += (p.lateralVel + slide) * dt;
 
       const limit = hw - 1.55;
@@ -1192,9 +1194,10 @@ export class Race {
       // Pose & trail.
       const f = this.track.frameAt(m.s);
       m.mesh.position.copy(f.pos).addScaledVector(f.right, m.d).addScaledVector(f.up, 0.95);
-      _tmpM.makeBasis(f.right, f.up, f.tangent);
+      frameBasis(_tmpM, f);
       _tmpQ.setFromRotationMatrix(_tmpM);
-      const yaw = Math.atan2(m.vd, Math.max(1, m.speed));
+      // Local +X is the driver's left, so a rightward drift (positive vd) needs a negative yaw.
+      const yaw = Math.atan2(-m.vd, Math.max(1, m.speed));
       _tmpQ2.setFromAxisAngle(UP, yaw);
       m.mesh.quaternion.copy(_tmpQ).multiply(_tmpQ2);
       m.trailTimer -= dt;
@@ -1254,7 +1257,7 @@ export class Race {
       }
       const f = this.track.frameAt(m.s);
       m.mesh.position.copy(f.pos).addScaledVector(f.right, m.d).addScaledVector(f.up, 0.34);
-      m.mesh.quaternion.copy(_tmpQ.setFromRotationMatrix(_tmpM.makeBasis(f.right, f.up, f.tangent)));
+      m.mesh.quaternion.copy(_tmpQ.setFromRotationMatrix(frameBasis(_tmpM, f)));
       m.mesh.rotateY(m.phase + m.age * 1.8);
       const pulse = 0.86 + 0.12 * Math.sin(m.age * 9 + m.phase);
       m.mesh.scale.setScalar(m.age < 0.55 ? 0.55 + (m.age / 0.55) * 0.45 : pulse);
@@ -1265,7 +1268,7 @@ export class Race {
     const f = this.track.frameAt(d.s);
     const bob = Math.sin(this.time * 3.0 + d.phase) * 0.05;
     d.model.group.position.copy(f.pos).addScaledVector(f.right, d.d).addScaledVector(f.up, 0.03 + bob);
-    _tmpM.makeBasis(f.right, f.up, f.tangent);
+    frameBasis(_tmpM, f);
     _tmpQ.setFromRotationMatrix(_tmpM);
     d.model.group.quaternion.copy(_tmpQ);
     d.model.group.rotateY(Math.sin(this.time * 0.9 + d.phase) * 0.08);
@@ -1555,7 +1558,8 @@ export class Race {
         let playerZone, aiZone;
         if (ds > 0.6) { playerZone = 'front'; aiZone = 'rear'; }
         else if (ds < -0.6) { playerZone = 'rear'; aiZone = 'front'; }
-        else { playerZone = side < 0 ? 'left' : 'right'; aiZone = side < 0 ? 'right' : 'left'; }
+        // side > 0 means the player is to the right of the rival, so the player's left side takes the hit.
+        else { playerZone = side < 0 ? 'right' : 'left'; aiZone = side < 0 ? 'left' : 'right'; }
         p.speed *= 0.82;
         aiR.speed *= 0.88;
         const mid = this.track.frameAt((p.s + aiR.s) / 2);
@@ -1662,18 +1666,14 @@ export class Race {
     const tr = this.track;
     const f = tr.frameAt(target.s);
     const basePos = f.pos.clone().addScaledVector(f.right, target.d).addScaledVector(f.up, 0.03);
-    const baseQuat = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(f.right, f.up, f.tangent));
+    const baseQuat = new THREE.Quaternion().setFromRotationMatrix(frameBasis(new THREE.Matrix4(), f));
     const pos = basePos.clone().addScaledVector(f.up, 0.95);
-    target.wreck = {
-      age: 0, basePos, baseQuat, right: f.right.clone(), up: f.up.clone(),
-      driftDir: target.d >= 0 ? 1 : -1,
-      spin: new THREE.Vector3(randRange(-4, 4), randRange(-5, 5), randRange(-5, 5)),
-      rot: new THREE.Vector3(0, 0, 0),
-      smokeTimer: 0.04,
-    };
+    // The wreck stays on the track where it exploded, upright and still;
+    // _updateWrecks pins the car to basePos/baseQuat from this same update on.
+    target.wreck = { age: 0, basePos, baseQuat, up: f.up.clone(), smokeTimer: 0.04 };
+    target.carModel.group.visible = true;
     target.carModel.flames.visible = false;
     if (target.carModel.underglow) target.carModel.underglow.visible = false;
-    if (target.isPlayer) target.carModel.group.visible = true;
 
     const scale = target.isPlayer ? 1.5 : 1.2;
     this.effects.explosion(pos, target.driver.color, scale);
@@ -1704,19 +1704,10 @@ export class Race {
       if (r.alive || !r.wreck) continue;
       const w = r.wreck;
       w.age += dt;
-      const u = Math.min(1, w.age / 1.25);
-      const ease = 1 - Math.pow(1 - u, 2.2);
+      // Wrecked cars stay where they exploded: no slide, hop or spin.
       const root = r.carModel.group;
-      const hop = Math.sin(Math.min(1, w.age / 0.95) * Math.PI) * 2.1;
-      root.position.copy(w.basePos).addScaledVector(w.right, w.driftDir * 2.8 * ease).addScaledVector(w.up, hop - 0.16 * ease);
-      const rotFade = 1 - u * 0.55;
-      w.rot.x += w.spin.x * dt * rotFade;
-      w.rot.y += w.spin.y * dt * rotFade;
-      w.rot.z += w.spin.z * dt * rotFade;
+      root.position.copy(w.basePos);
       root.quaternion.copy(w.baseQuat);
-      root.rotateX(w.rot.x);
-      root.rotateY(w.rot.y);
-      root.rotateZ(w.rot.z);
       if (w.age < 6.5) {
         w.smokeTimer -= dt;
         if (w.smokeTimer <= 0) {
@@ -1814,9 +1805,10 @@ export class Race {
   _poseRacer(r, dt, frame, steerVal) {
     const m = r.carModel;
     m.group.position.copy(frame.pos).addScaledVector(frame.right, r.d).addScaledVector(frame.up, 0.03);
-    _tmpM.makeBasis(frame.right, frame.up, frame.tangent);
+    frameBasis(_tmpM, frame);
     _tmpQ.setFromRotationMatrix(_tmpM);
-    const yaw = clamp(steerVal * 0.15 + r.lateralVel * 0.007, -0.32, 0.32);
+    // Positive steer means steering right (+d). Local +X is the driver's left, so yaw is negative.
+    const yaw = clamp(-(steerVal * 0.15 + r.lateralVel * 0.007), -0.32, 0.32);
     if (Math.abs(yaw) > 0.0001) {
       _tmpQ2.setFromAxisAngle(UP, yaw);
       _tmpQ.multiply(_tmpQ2);

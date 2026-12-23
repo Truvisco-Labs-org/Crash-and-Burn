@@ -286,6 +286,11 @@ function syncShowroomForScreen(name) {
 
 function showScreen(name) {
   if (name !== 'race' && name !== 'results') disposeRace();
+  // Menu screens play the title song; the race screen sets its own circuit song.
+  if (name !== 'race' && name !== 'results') {
+    audio.setMusicTrack('title');
+    audio.setMusicIntensity(0.85);
+  }
   state.screen = name;
   document.body.dataset.screen = name;
   document.querySelectorAll('.screen').forEach((s) => s.classList.toggle('active', s.id === `screen-${name}`));

@@ -75,7 +75,7 @@ Each circuit has five named tracks (30 in total), for example Crash Course has R
 ### Track generation (`src/track.js`)
 
 - A track is a closed Catmull-Rom loop generated from a seed built from the track ID, so every track is identical on every load.
-- The loop is sampled into 560 evenly spaced frames. Each frame stores position (`pos`), tangent, banked right and up vectors, curvature and surface type.
+- The loop is sampled into 560 evenly spaced frames. Each frame stores position (`pos`), tangent, banked right and up vectors, curvature and surface type. `right` is the driver's right (`tangent × up`), so the road, the right-hand pit lane and the walls all line up with the screen. Because `(right, up, tangent)` is left-handed, oriented models use the basis `(left, up, tangent)` from the shared `frameBasis()` helper, which puts model `+X` on the driver's left.
 - Hills use layered sine waves with a circuit-specific amplitude. Banked turns are driven by curvature and the circuit bank gain. Width comes from the circuit.
 - **Surface zones** (two per track from the circuit's pool) replace the road surface for a stretch of the lap: grip, top speed and drag change, and the road material and HUD warning follow.
 - A **pit lane** runs on the right side before the start/finish straight. The HUD shows a pit hint when you approach it.
@@ -96,7 +96,7 @@ Each circuit has five named tracks (30 in total), for example Crash Course has R
 
 - Frame-time simulation in `Race.update`: each frame's delta is capped at 0.05 s, so a slow frame cannot jump the simulation far ahead.
 - **Throttle / brake:** acceleration falls with speed; braking is strong. Off-road is impossible; barriers stop you.
-- **Steering:** moves lateral offset `d` with inertia. Steering rate, lateral speed and grip come from the car's handling stat and the surface. A hard late swerve can juke a homing missile.
+- **Steering:** `A` or `←` steers left, `D` or `→` steers right; positive `d` is the right-hand side of the road. Steering moves `d` with inertia, and the car's yaw, front wheels, body lean and the cockpit wheel follow the input. Steering rate, lateral speed and grip come from the car's handling stat and the surface. A hard late swerve can juke a homing missile.
 - **Walls:** hitting a barrier at speed, or grinding along it with the wheel turned into it, takes armor damage from that side, costs speed and starts a short impact cooldown. Continuous grinding is a real penalty.
 - **Nitro:** needs throttle and nitro fuel. It boosts top speed by 26–45% depending on upgrades, changes the camera FOV and flames, and drains fuel. Fuel refills in the pit.
 - **Slipstream:** none. Catching a rival means faster lines, nitro or weapons.
@@ -106,8 +106,8 @@ Each circuit has five named tracks (30 in total), for example Crash Course has R
 ### Armor and wrecks
 
 - Every car has four armor zones: **front, rear, left, right**. The HUD shows each zone as a number and a bar; colors move from green to amber to red, and a critical zone warns the player.
-- Any zone at zero destroys the car. A wrecked rival is removed from the road and credited to the attacker (or marked as a wall wreck if no attacker).
-- A wrecked player sees the wreck camera, a WRECKED banner and the results screen with a continue or retry option.
+- Any zone at zero destroys the car and credits the attacker (or marks it as a wall wreck if no attacker). The wreck stays on the track where it exploded, upright and still for the rest of the race: it does not slide, hop or spin. Its flames and underglow go out and it smokes for a few seconds. A wrecked rival is out of the race; other cars drive through wrecks.
+- A wrecked player sees the wreck camera orbit the wreck, a WRECKED banner and the results screen with a continue or retry option.
 - Destroyed cars are classified below finishers, in elimination order: the first car out is placed highest among the wrecks (if a car dies while two rivals are still running, it finishes 3rd), as in the original.
 - Damage directions: bullets and mines hit the rear when fired from behind, the front when you drive into a mine or get shot from the front; missiles hit the rear; wall hits damage the side you touch; explosion splash can hit nearby zones.
 
@@ -189,10 +189,14 @@ Maxing all six categories costs $26,850. The shop lists all four tiers for each 
 - The race world has fog, a sky dome with sun, procedural scenery, particle systems and a moving sun/light setup per theme.
 - Responsive layout for desktop and smaller windows; the UI scales typography and columns.
 
-### Sound (`src/audio.js`)
+### Sound (`src/audio.js`, `src/soundtrack.js`, `src/songs.js`)
 
 - Fully synthesised with the Web Audio API. No audio files.
-- An original synthwave track at 106 BPM: Am–F–C–G–Am–F–Dm–E progression, with bass, arpeggio, pad, lead in the later bars, and drums. The music rises in intensity during a race.
+- Seven original rock 'n' roll songs: the title theme and one per circuit. Title: Redline Boogie (D, 126 BPM, shuffled rockabilly boogie with honky-tonk piano and a clean guitar). Circuits: Rust Belt Rocker (Crash Course, D, 152), Red Mesa Stomp (Whiplash, E minor, 140), Tidal Fury (Shockwave, D minor, 132), Cinder Rocket (Firestorm, E minor, 168), Frozen Steel Blues (Wasteland, D minor, 84, half-time heavy blues) and The Last Burn (Deathdrome, A minor, 160, twin harmony guitars). The 1993 Crash 'N' Burn score set the mood; every riff and melody is original.
+- The band engine (`RockBand` in `src/soundtrack.js`) plays double-tracked distorted rhythm guitars through a synthetic speaker-cabinet impulse, a clean rockabilly guitar with slapback echo, a lead guitar with bends and vibrato, bass, drums (kick, snare, hats, ride, crash, toms, clap), honky-tonk piano and a rock organ, all through a music compressor and a synthetic room reverb.
+- Each song is a song-book entry (`src/songs.js`) of chord bars, 16-step patterns and note lists. A timer schedules each sixteenth-note step ahead on the audio clock. Songs with swing push the off-beat eighth of each beat later, for a shuffle feel.
+- The compiler checks every pattern's length and tokens, chord names and note durations when a song loads. If a song fails to load, the game warns and keeps the title song instead of stopping the race.
+- Menus play the title song. Each race plays its circuit song with the music at full level, and the song drops to a lower level on the results screen (music bus 0.31 against 0.50 in the race). The music setting turns the soundtrack on or off.
 - Synthesised engine loop tied to throttle and speed, weapon fire, laser, missile lock and launch, explosions, hits, armor warnings, pit service, countdown beeps, finish sting, and UI clicks.
 - Music and SFX have independent settings. Audio starts after the first user gesture, as browsers require.
 
@@ -216,7 +220,9 @@ Maxing all six categories costs $26,850. The shop lists all four tiers for each 
 | `src/showroom.js` | Title-screen 3D showroom scene |
 | `src/race.js` | Race engine: physics, weapons, missiles, mines, drones, AI, damage, pit lane, camera, HUD updates, banners/tickers, results payload, input, disposal |
 | `src/effects.js` | Particles, explosions, sparks, beams, trails, shockwaves |
-| `src/audio.js` | Web Audio music and sound effects |
+| `src/audio.js` | Web Audio sound effects, engine loop and music scheduler |
+| `src/soundtrack.js` | Live rock band engine: guitar, bass, drums, piano, organ, reverb |
+| `src/songs.js` | Song book: seven original rock 'n' roll songs |
 | `src/styles.css` | Complete UI styling, HUD, screens, modals, responsive rules |
 | `scripts/playtest.mjs` | Headless end-to-end playtest with a real-input bot and screenshots |
 

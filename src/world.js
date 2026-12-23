@@ -3,6 +3,7 @@
 
 import * as THREE from 'three';
 import { GROUND_Y, createRoadTextures, makeGroundTexture, makeBarrierTexture, makeCheckerTexture, makeWindowTexture, makeSignMaterial, makeBillboardMaterial, makeParticleTexture, mulberry32, hashString } from './worldArt.js';
+import { frameBasis } from './track.js';
 
 const UP = new THREE.Vector3(0, 1, 0);
 export { GROUND_Y };
@@ -110,8 +111,9 @@ const BILLBOARDS = [
   { title: 'VORTEX', sub: 'CATCH ME IF YOU CAN AFFORD TO', tag: 'DRUGER // #01' },
 ];
 
+// Oriented props use local +X on the driver's left (see frameBasis in track.js).
 function frameQuaternion(frame) {
-  return new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(frame.right, frame.up, frame.tangent));
+  return new THREE.Quaternion().setFromRotationMatrix(frameBasis(new THREE.Matrix4(), frame));
 }
 
 function addInstances(scene, geometry, material, list, name = '') {
@@ -167,7 +169,8 @@ function ribbonGeometry(track, latA, latB, yOffset = 0.05, opts = {}) {
     const u0 = (i * track.ds) / uvScale;
     const u1 = ((i + 1) * track.ds) / uvScale;
     uv.push(u0, vBase * vRepeat, u0, (vBase + 1) * vRepeat, u1, (vBase + 1) * vRepeat, u1, vBase * vRepeat);
-    idx.push(base, base + 2, base + 1, base, base + 3, base + 2);
+    // Winding faces up: right x tangent = up.
+    idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
     vBase++;
   }
   const g = new THREE.BufferGeometry();
@@ -196,7 +199,8 @@ function barrierGeometry(track, side) {
     const u0 = (i * track.ds) / 12;
     const u1 = ((i + 1) * track.ds) / 12;
     uv.push(u0, 0, u0, 1, u1, 1, u1, 0);
-    idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    // Winding normals face outward: tangent x up = right.
+    idx.push(base, base + 2, base + 1, base, base + 3, base + 2);
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
@@ -459,7 +463,7 @@ function addRoad(scene, track, circuit, state) {
     const u0 = (i * track.ds) / 9;
     const u1 = ((i + 1) * track.ds) / 9;
     B.uv.push(u0, 0, u0, 1, u1, 1, u1, 0);
-    B.idx.push(base, base + 2, base + 1, base, base + 3, base + 2);
+    B.idx.push(base, base + 1, base + 2, base, base + 2, base + 3); // faces up
   }
 
   const materials = {
@@ -551,7 +555,7 @@ function addRoad(scene, track, circuit, state) {
   lineGeo.rotateX(-Math.PI / 2);
   const startLine = new THREE.Mesh(lineGeo, checkerMat);
   startLine.matrixAutoUpdate = false;
-  startLine.matrix.makeBasis(f0.right, f0.up, f0.tangent).setPosition(f0.pos.clone().addScaledVector(f0.up, 0.075));
+  frameBasis(startLine.matrix, f0).setPosition(f0.pos.clone().addScaledVector(f0.up, 0.075));
   scene.add(startLine);
 }
 
@@ -657,35 +661,37 @@ function addPitComplex(scene, track, circuit, state) {
     const g = new THREE.Group();
     g.position.copy(s.pos);
     g.quaternion.copy(frameQuaternion(s));
-    const x = hw + 3.25;
+    // frameQuaternion's local +X points to the driver's left, so the bays use
+    // negative local X to sit on the right-hand side with the pit lane.
+    const x = -(hw + 3.25);
     // Canopy roof
     const roof = new THREE.Mesh(new THREE.BoxGeometry(5.0, 0.32, 5.8), roofMat);
     roof.position.set(x, 4.2, 0);
     g.add(roof);
     const roofLip = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.42, 5.8), lightMat);
-    roofLip.position.set(x - 2.42, 4.12, 0);
+    roofLip.position.set(x + 2.42, 4.12, 0);
     g.add(roofLip);
     // Posts
     for (const z of [-2.5, 2.5]) {
       const post = new THREE.Mesh(new THREE.BoxGeometry(0.26, 4.4, 0.26), darkMat);
-      post.position.set(x + 2.2, 1.9, z);
+      post.position.set(x - 2.2, 1.9, z);
       g.add(post);
     }
     const back = new THREE.Mesh(new THREE.BoxGeometry(0.3, 4.0, 5.6), darkMat);
-    back.position.set(x + 2.5, 1.8, 0);
+    back.position.set(x - 2.5, 1.8, 0);
     g.add(back);
     // Tool cabinet + glowing screen
     const cab = new THREE.Mesh(new THREE.BoxGeometry(1.1, 1.25, 1.8), toolMat);
-    cab.position.set(x + 1.65, 0.55, (k % 2 ? -1 : 1) * 1.0);
+    cab.position.set(x - 1.65, 0.55, (k % 2 ? -1 : 1) * 1.0);
     g.add(cab);
     const screenMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(circuit.accent2).multiplyScalar(1.5) });
     const screen = new THREE.Mesh(new THREE.PlaneGeometry(1.8, 1.0), screenMat);
-    screen.position.set(x + 2.32, 2.75, 0);
-    screen.rotation.y = -Math.PI / 2;
+    screen.position.set(x - 2.32, 2.75, 0);
+    screen.rotation.y = Math.PI / 2;
     g.add(screen);
     // Bay number plate on the front edge, facing approaching cars.
     const plate = new THREE.Mesh(new THREE.PlaneGeometry(2.2, 0.55), makeSignMaterial({ title: `PIT 0${k + 1}`, accent: green, accent2: '#ffffff', texW: 512, texH: 128, dark: '#0b1410', titleScale: 1.15 }));
-    plate.position.set(x - 1.2, 3.75, -2.94);
+    plate.position.set(x + 1.2, 3.75, -2.94);
     plate.rotation.y = Math.PI;
     g.add(plate);
     scene.add(g);
@@ -706,16 +712,18 @@ function addBillboards(scene, track, circuit, rand) {
     const g = new THREE.Group();
     g.position.copy(f.pos).addScaledVector(f.right, lat).addScaledVector(f.up, 4.8);
     g.quaternion.copy(frameQuaternion(f));
+    // Local +X points to the driver's left, so local outward is -side.
+    const lx = -side;
     // Face toward the road.
     const mat = makeBillboardMaterial({ ...bb, accent: circuit.accent, accent2: circuit.accent2 });
     const board = new THREE.Mesh(new THREE.PlaneGeometry(10.5, 5.25), mat);
-    board.rotation.y = -side * Math.PI / 2;
+    board.rotation.y = -lx * Math.PI / 2;
     g.add(board);
     // Neon frame
     const frameMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(circuit.accent).multiplyScalar(1.7) });
     for (const dy of [-2.72, 2.72]) {
       const bar = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.14, 10.7), frameMat);
-      bar.position.set(side * 0.06, dy, 0);
+      bar.position.set(lx * 0.06, dy, 0);
       g.add(bar);
     }
     // Support poles down to the ground (in local track-frame space the ground is far below).
@@ -725,7 +733,7 @@ function addBillboards(scene, track, circuit, rand) {
     const poleLen = drop - 2.3;
     for (const z of [-3.4, 3.4]) {
       const pole = new THREE.Mesh(new THREE.BoxGeometry(0.36, poleLen, 0.36), poleMat);
-      pole.position.set(side * 0.35, -2.55 - poleLen / 2, z);
+      pole.position.set(lx * 0.35, -2.55 - poleLen / 2, z);
       g.add(pole);
     }
     scene.add(g);

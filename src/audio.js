@@ -1,27 +1,8 @@
-// Fully synthesized Web Audio: original synthwave soundtrack, engine, weapons,
-// UI feedback and explosions. No audio files are required.
+// Fully synthesized Web Audio: an original rock 'n' roll soundtrack (see
+// src/soundtrack.js and src/songs.js), engine, weapons, UI feedback and
+// explosions. No audio files are required.
 
-const mtof = (m) => 440 * Math.pow(2, (m - 69) / 12);
-
-const PROGRESSION = [
-  { root: 33, chord: [57, 60, 64] }, // Am
-  { root: 29, chord: [53, 57, 60] }, // F
-  { root: 36, chord: [60, 64, 67] }, // C
-  { root: 31, chord: [55, 59, 62] }, // G
-  { root: 33, chord: [57, 60, 64] }, // Am
-  { root: 29, chord: [53, 57, 60] }, // F
-  { root: 38, chord: [50, 53, 57] }, // Dm
-  { root: 28, chord: [52, 56, 59] }, // E
-];
-
-const ARP_PATTERN = [0, 1, 2, 1, 0, 2, 1, 2, 0, 1, 2, 1, 2, 1, 0, 1];
-const BASS_PATTERN = [0, 0, 12, 0, 0, 7, 12, 7];
-const LEAD_BARS = {
-  4: [[0, 69, 0.5], [8, 72, 0.5], [12, 76, 0.32]],
-  5: [[0, 74, 0.6], [8, 72, 0.5], [12, 69, 0.32]],
-  6: [[0, 74, 0.42], [4, 77, 0.42], [8, 74, 0.5], [12, 69, 0.32]],
-  7: [[0, 71, 0.5], [8, 68, 0.5], [12, 64, 0.4]],
-};
+import { RockBand } from './soundtrack.js';
 
 export class GameAudio {
   constructor() {
@@ -30,8 +11,8 @@ export class GameAudio {
     this.musicOn = true;
     this.sfxOn = true;
     this.musicIntensity = 0;
-    this.bpm = 106;
-    this.stepDur = 60 / 106 / 4;
+    this.trackId = 'title';
+    this.band = null;
     this.step = 0;
     this.nextNoteTime = 0;
     this.musicTimer = null;
@@ -62,35 +43,23 @@ export class GameAudio {
       this.compressor.connect(ctx.destination);
 
       this.musicBus = ctx.createGain();
-      this.musicBus.gain.value = this.musicOn ? 0.4 : 0;
+      this.musicBus.gain.value = this.musicOn ? this._musicLevel() : 0;
       this.musicBus.connect(this.master);
 
       this.sfxBus = ctx.createGain();
       this.sfxBus.gain.value = this.sfxOn ? 0.75 : 0;
       this.sfxBus.connect(this.master);
 
-      // Delay send for arps and lead.
-      this.delay = ctx.createDelay(1.0);
-      this.delay.delayTime.value = this.stepDur * 3;
-      this.delayFeedback = ctx.createGain();
-      this.delayFeedback.gain.value = 0.28;
-      this.delayFilter = ctx.createBiquadFilter();
-      this.delayFilter.type = 'lowpass';
-      this.delayFilter.frequency.value = 2000;
-      this.delaySend = ctx.createGain();
-      this.delaySend.gain.value = 0.35;
-      this.delaySend.connect(this.delay);
-      this.delay.connect(this.delayFilter);
-      this.delayFilter.connect(this.delayFeedback);
-      this.delayFeedback.connect(this.delay);
-      this.delayFilter.connect(this.musicBus);
-
-      // Noise buffer.
+      // Noise buffer (drums, weapons, explosions).
       const len = ctx.sampleRate * 2;
       const buf = ctx.createBuffer(1, len, ctx.sampleRate);
       const data = buf.getChannelData(0);
       for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
       this.noiseBuf = buf;
+
+      // The rock 'n' roll band: guitars, bass, drums, piano and organ.
+      this.band = new RockBand(ctx, this.musicBus, this.noiseBuf);
+      this.band.setSong(this.trackId);
 
       this.initEngine();
       this.ready = true;
@@ -108,203 +77,60 @@ export class GameAudio {
     if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
   }
 
+  _musicLevel() {
+    return 0.5 * (0.55 + this.musicIntensity * 0.45);
+  }
+
   setSettings({ music, sfx }) {
     if (typeof music === 'boolean') this.musicOn = music;
     if (typeof sfx === 'boolean') this.sfxOn = sfx;
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
-    this.musicBus.gain.setTargetAtTime(this.musicOn ? 0.4 * (0.55 + this.musicIntensity * 0.45) : 0, now, 0.08);
+    this.musicBus.gain.setTargetAtTime(this.musicOn ? this._musicLevel() : 0, now, 0.08);
     this.sfxBus.gain.setTargetAtTime(this.sfxOn ? 0.75 : 0, now, 0.05);
   }
 
   setMusicIntensity(v) {
     this.musicIntensity = v;
     if (!this.ctx) return;
-    this.musicBus.gain.setTargetAtTime(this.musicOn ? 0.4 * (0.55 + v * 0.45) : 0, this.ctx.currentTime, 0.2);
+    this.musicBus.gain.setTargetAtTime(this.musicOn ? this._musicLevel() : 0, this.ctx.currentTime, 0.2);
+  }
+
+  // Switch the soundtrack: 'title' or a circuit id (see src/songs.js).
+  setMusicTrack(id) {
+    const track = id || 'title';
+    if (this.trackId === track && this.band && this.band.song) return;
+    this.trackId = track;
+    if (!this.ctx || !this.band) return;
+    let changed = false;
+    try {
+      changed = this.band.setSong(track);
+    } catch (e) {
+      // A broken song book entry must never stop a race from starting.
+      console.warn(`Soundtrack "${track}" failed to load`, e);
+      try { changed = !this.band.song && this.band.setSong('title'); } catch (e2) { console.warn('Title song failed to load', e2); }
+    }
+    if (!changed) return;
+    const now = this.ctx.currentTime;
+    this.step = 0;
+    this.nextNoteTime = now + (this.ctx.state === 'running' ? 0.2 : 0.08);
   }
 
   // ------------------------------------------------------------------ Music
   scheduler() {
     const ctx = this.ctx;
-    if (!ctx || !this.ready) return;
+    if (!ctx || !this.ready || !this.band) return;
     if (ctx.state !== 'running') {
       this.nextNoteTime = ctx.currentTime + 0.06;
       return;
     }
-    while (this.nextNoteTime < ctx.currentTime + 0.14) {
-      this.scheduleStep(this.step, this.nextNoteTime);
-      this.nextNoteTime += this.stepDur;
-      this.step = (this.step + 1) % 128;
+    // After a background tab or a hitch, skip ahead instead of bursting notes.
+    if (this.nextNoteTime < ctx.currentTime - 0.25) this.nextNoteTime = ctx.currentTime + 0.05;
+    while (this.nextNoteTime < ctx.currentTime + 0.16) {
+      if (this.musicOn) this.band.scheduleStep(this.step, this.nextNoteTime);
+      this.nextNoteTime += this.band.stepDur;
+      this.step = (this.step + 1) % this.band.loopSteps;
     }
-  }
-
-  scheduleStep(step, t) {
-    if (!this.musicOn) return;
-    const bar = Math.floor(step / 16);
-    const st = step % 16;
-    const chord = PROGRESSION[bar % 8];
-    const intensity = this.musicIntensity;
-    const sd = this.stepDur;
-
-    // Kick: four on the floor.
-    if (st === 0 || st === 4 || st === 8 || st === 12 || (st === 14 && intensity > 0.5)) {
-      this.kick(t);
-    }
-    // Snare / clap.
-    if (st === 4 || st === 12) this.snare(t);
-    // Hats.
-    if (st % 2 === 0) this.hat(t, st % 4 === 2 ? 0.11 : 0.055);
-    if (intensity > 0.5 && st % 2 === 1) this.hat(t, 0.03);
-
-    // Bass: eighth notes.
-    if (st % 2 === 0) {
-      const idx = st / 2;
-      const note = chord.root + BASS_PATTERN[idx];
-      this.bassNote(mtof(note), t, sd * 1.75, 0.21);
-    }
-
-    // Pad once per bar.
-    if (st === 0) {
-      for (const n of chord.chord) this.padNote(mtof(n), t, sd * 16.4, 0.045 + intensity * 0.012);
-    }
-
-    // Arp.
-    const arpNote = chord.chord[ARP_PATTERN[st]] + 12;
-    const arpGain = (0.028 + intensity * 0.03) * (st % 4 === 0 ? 1.15 : 0.9);
-    this.arpNote(mtof(arpNote), t, sd * 0.85, arpGain);
-
-    // Lead motif in the second half of the loop while racing.
-    const lead = LEAD_BARS[bar];
-    if (lead) {
-      for (const [ls, midi, dur] of lead) {
-        if (ls === st) {
-          this.leadNote(mtof(midi), t, dur, 0.04 + intensity * 0.03);
-        }
-      }
-    }
-  }
-
-  kick(t) {
-    const ctx = this.ctx;
-    const osc = ctx.createOscillator();
-    const g = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(160, t);
-    osc.frequency.exponentialRampToValueAtTime(46, t + 0.11);
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(0.85, t + 0.004);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.28);
-    osc.connect(g); g.connect(this.musicBus);
-    osc.start(t); osc.stop(t + 0.3);
-  }
-
-  snare(t) {
-    const ctx = this.ctx;
-    const src = ctx.createBufferSource();
-    src.buffer = this.noiseBuf;
-    const hp = ctx.createBiquadFilter();
-    hp.type = 'bandpass'; hp.frequency.value = 1900; hp.Q.value = 0.7;
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(0.34, t + 0.004);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.17);
-    src.connect(hp); hp.connect(g); g.connect(this.musicBus);
-    src.start(t, Math.random()); src.stop(t + 0.2);
-    const osc = ctx.createOscillator();
-    const og = ctx.createGain();
-    osc.type = 'triangle'; osc.frequency.setValueAtTime(210, t);
-    osc.frequency.exponentialRampToValueAtTime(130, t + 0.08);
-    og.gain.setValueAtTime(0.18, t); og.gain.exponentialRampToValueAtTime(0.0001, t + 0.1);
-    osc.connect(og); og.connect(this.musicBus);
-    osc.start(t); osc.stop(t + 0.12);
-  }
-
-  hat(t, gainAmt) {
-    const ctx = this.ctx;
-    const src = ctx.createBufferSource();
-    src.buffer = this.noiseBuf;
-    const hp = ctx.createBiquadFilter();
-    hp.type = 'highpass'; hp.frequency.value = 7800;
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(gainAmt, t + 0.002);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.045);
-    src.connect(hp); hp.connect(g); g.connect(this.musicBus);
-    src.start(t, Math.random()); src.stop(t + 0.06);
-  }
-
-  bassNote(freq, t, dur, vol) {
-    const ctx = this.ctx;
-    const osc = ctx.createOscillator();
-    const osc2 = ctx.createOscillator();
-    const filter = ctx.createBiquadFilter();
-    const g = ctx.createGain();
-    osc.type = 'sawtooth'; osc.frequency.value = freq;
-    osc2.type = 'square'; osc2.frequency.value = freq; osc2.detune.value = -6;
-    filter.type = 'lowpass'; filter.Q.value = 2.5;
-    filter.frequency.setValueAtTime(900, t);
-    filter.frequency.exponentialRampToValueAtTime(190, t + dur * 0.9);
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(vol, t + 0.008);
-    g.gain.setValueAtTime(vol, t + dur * 0.55);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    osc.connect(filter); osc2.connect(filter); filter.connect(g); g.connect(this.musicBus);
-    osc.start(t); osc2.start(t); osc.stop(t + dur + 0.03); osc2.stop(t + dur + 0.03);
-  }
-
-  padNote(freq, t, dur, vol) {
-    const ctx = this.ctx;
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'lowpass'; filter.frequency.value = 780; filter.Q.value = 0.6;
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.linearRampToValueAtTime(vol, t + 0.35);
-    g.gain.setValueAtTime(vol, t + dur * 0.7);
-    g.gain.linearRampToValueAtTime(0.0001, t + dur);
-    filter.connect(g); g.connect(this.musicBus);
-    for (const det of [-7, 0, 7]) {
-      const osc = ctx.createOscillator();
-      osc.type = 'sawtooth'; osc.frequency.value = freq; osc.detune.value = det;
-      osc.connect(filter); osc.start(t); osc.stop(t + dur + 0.05);
-    }
-  }
-
-  arpNote(freq, t, dur, vol) {
-    const ctx = this.ctx;
-    const osc = ctx.createOscillator();
-    const filter = ctx.createBiquadFilter();
-    const g = ctx.createGain();
-    osc.type = 'square'; osc.frequency.value = freq;
-    filter.type = 'bandpass'; filter.frequency.value = Math.min(5200, freq * 2.2); filter.Q.value = 1.4;
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(vol, t + 0.006);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    osc.connect(filter); filter.connect(g); g.connect(this.musicBus); g.connect(this.delaySend);
-    osc.start(t); osc.stop(t + dur + 0.03);
-  }
-
-  leadNote(freq, t, dur, vol) {
-    const ctx = this.ctx;
-    const osc = ctx.createOscillator();
-    const osc2 = ctx.createOscillator();
-    const filter = ctx.createBiquadFilter();
-    const g = ctx.createGain();
-    osc.type = 'sawtooth'; osc.frequency.value = freq;
-    osc2.type = 'triangle'; osc2.frequency.value = freq * 1.005;
-    filter.type = 'lowpass'; filter.frequency.value = 1900; filter.Q.value = 1.2;
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.linearRampToValueAtTime(vol, t + 0.03);
-    g.gain.setValueAtTime(vol, t + dur * 0.65);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    // Gentle vibrato.
-    const lfo = ctx.createOscillator();
-    const lfoGain = ctx.createGain();
-    lfo.frequency.value = 5.5; lfoGain.gain.value = 4.5;
-    lfo.connect(lfoGain); lfoGain.connect(osc.detune);
-    osc.connect(filter); osc2.connect(filter); filter.connect(g);
-    g.connect(this.musicBus); g.connect(this.delaySend);
-    osc.start(t); osc2.start(t); lfo.start(t);
-    osc.stop(t + dur + 0.05); osc2.stop(t + dur + 0.05); lfo.stop(t + dur + 0.05);
   }
 
   // ------------------------------------------------------------------ Engine
