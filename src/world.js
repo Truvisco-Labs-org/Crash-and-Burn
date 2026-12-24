@@ -2,7 +2,7 @@
 // pit lane, gantries, billboards, theme scenery, lighting and ambient particles.
 
 import * as THREE from 'three';
-import { GROUND_Y, createRoadTextures, makeGroundTexture, makeBarrierTexture, makeCheckerTexture, makeWindowTexture, makeSignMaterial, makeBillboardMaterial, makeParticleTexture, mulberry32, hashString } from './worldArt.js';
+import { GROUND_Y, createRoadTextures, createGroundTextures, createBarrierTextures, makeCheckerTexture, createWindowTextures, makePaintTexture, makeContainerTexture, makeRockTexture, makeSignMaterial, makeBillboardMaterial, makeParticleTexture, mulberry32, hashString } from './worldArt.js';
 import { frameBasis } from './track.js';
 
 const UP = new THREE.Vector3(0, 1, 0);
@@ -49,7 +49,7 @@ const THEMES = {
     hemi: ['#7fbfe0', '#06111a', 1.15],
     sunLight: ['#9ed8ff', 2.2, [-50, 90, 35]],
     rimLight: ['#22e6ff', 1.0, [65, 35, -70]],
-    ground: { kind: 'ocean', metalness: 0.55, roughness: 0.2, emissive: 0, env: 1.25, scroll: [0.018, 0.006] },
+    ground: { kind: 'ocean', metalness: 0.12, roughness: 0.3, emissive: 0, env: 0.6, scroll: [0.018, 0.006] },
     mountains: { kind: 'mesas', color: '#0e2938', count: 14 },
     dust: { mode: 'rain', color: '#bfe9ff', count: 720, size: 0.1, opacity: 0.55, speed: 36 },
     envIntensity: 0.85,
@@ -81,7 +81,7 @@ const THEMES = {
     sunLight: ['#c8ecff', 2.5, [55, 90, 25]],
     rimLight: ['#5dffc0', 0.9, [-65, 35, -65]],
     ground: { kind: 'ice', metalness: 0.35, roughness: 0.3, emissive: 0, env: 1.05, scroll: [0, 0] },
-    mountains: { kind: 'spires', color: '#1d3b53', count: 20 },
+    mountains: { kind: 'spires', color: '#1d3b53', count: 20, snow: 0.85 },
     dust: { mode: 'snow', color: '#e6f8ff', count: 520, size: 0.17, opacity: 0.75, speed: 3.2 },
     envIntensity: 0.85,
   },
@@ -95,7 +95,7 @@ const THEMES = {
     hemi: ['#9a8cff', '#0a0716', 1.1],
     sunLight: ['#f0c8ff', 2.5, [60, 85, 30]],
     rimLight: ['#ff3d9a', 1.3, [-65, 35, -65]],
-    ground: { kind: 'orbital', metalness: 0.45, roughness: 0.45, emissive: 1.15, env: 0.55, scroll: [0.004, 0.004] },
+    ground: { kind: 'orbital', metalness: 0.2, roughness: 0.5, emissive: 1.0, env: 0.22, scroll: [0.004, 0.004] },
     mountains: { kind: 'none', color: '#150b2d', count: 0 },
     dust: { mode: 'dust', color: '#ff9bd6', count: 200, size: 0.13, opacity: 0.55, speed: 0.35 },
     envIntensity: 0.75,
@@ -220,7 +220,7 @@ function disposeScene(scene) {
       const list = Array.isArray(obj.material) ? obj.material : [obj.material];
       list.forEach((m) => {
         mats.add(m);
-        for (const key of ['map', 'emissiveMap', 'alphaMap']) {
+        for (const key of ['map', 'emissiveMap', 'alphaMap', 'normalMap', 'roughnessMap', 'metalnessMap', 'bumpMap']) {
           if (m[key]) texs.add(m[key]);
         }
         if (m.uniforms) {
@@ -442,12 +442,28 @@ function createSky(scene, theme, circuit, state) {
 // Road, barriers, pillars, pit lane, gantries
 // ---------------------------------------------------------------------------
 
+// Build a material from a baked surface ({ map, normalMap, roughnessMap }).
+// With a roughness map present, the scalar roughness is 1.0 so the map alone sets gloss.
+function surfaceMaterial(Ctor, surf, { normalScale = 0.8, roughness = 1.0, emissiveFromMap = null, ...rest } = {}) {
+  return new Ctor({
+    map: surf.map,
+    normalMap: surf.normalMap || null,
+    roughnessMap: surf.roughnessMap || null,
+    roughness: surf.roughnessMap ? 1.0 : roughness,
+    normalScale: new THREE.Vector2(normalScale, normalScale),
+    ...(emissiveFromMap ? { emissive: new THREE.Color(emissiveFromMap), emissiveMap: surf.map } : {}),
+    ...rest,
+  });
+}
+
 function addRoad(scene, track, circuit, state) {
-  const tex = createRoadTextures();
+  // Bake only the surfaces this circuit can use: asphalt plus its two surface zones.
+  const surfaceKeys = ['asphalt', ...circuit.surfacePool];
+  const tex = createRoadTextures(surfaceKeys);
   const N = track.sampleCount;
   const hw = track.halfWidth;
   const buckets = {};
-  for (const key of ['asphalt', 'water', 'mud', 'ice', 'oil', 'steel', 'glass']) buckets[key] = { pos: [], uv: [], idx: [] };
+  for (const key of surfaceKeys) buckets[key] = { pos: [], uv: [], idx: [] };
 
   for (let i = 0; i < N; i++) {
     const a = track.samples[i];
@@ -466,15 +482,21 @@ function addRoad(scene, track, circuit, state) {
     B.idx.push(base, base + 1, base + 2, base, base + 2, base + 3); // faces up
   }
 
-  const materials = {
-    asphalt: new THREE.MeshStandardMaterial({ map: tex.asphalt, roughness: 0.82, metalness: 0.22, envMapIntensity: 0.7 }),
-    water: new THREE.MeshPhysicalMaterial({ map: tex.water, roughness: 0.1, metalness: 0.32, transparent: true, opacity: 0.86, envMapIntensity: 1.6, emissive: new THREE.Color('#0b4b5c'), emissiveMap: tex.water, emissiveIntensity: 0.4, clearcoat: 1, clearcoatRoughness: 0.05 }),
-    mud: new THREE.MeshStandardMaterial({ map: tex.mud, roughness: 0.96, metalness: 0.04, envMapIntensity: 0.3 }),
-    ice: new THREE.MeshPhysicalMaterial({ map: tex.ice, roughness: 0.08, metalness: 0.1, transparent: true, opacity: 0.88, envMapIntensity: 1.7, clearcoat: 1, clearcoatRoughness: 0.04 }),
-    oil: new THREE.MeshPhysicalMaterial({ map: tex.oil, roughness: 0.05, metalness: 0.55, envMapIntensity: 2.0, clearcoat: 1, clearcoatRoughness: 0.03 }),
-    steel: new THREE.MeshStandardMaterial({ map: tex.steel, roughness: 0.34, metalness: 0.86, envMapIntensity: 1.2 }),
-    glass: new THREE.MeshPhysicalMaterial({ map: tex.glass, roughness: 0.05, metalness: 0.2, transparent: true, opacity: 0.6, envMapIntensity: 1.9, clearcoat: 1, clearcoatRoughness: 0.03, emissive: new THREE.Color('#155a6e'), emissiveMap: tex.glass, emissiveIntensity: 0.55 }),
+  // Material recipes per road surface. Every surface takes its gloss from a baked
+  // roughness map, so the scalar roughness stays at 1.0 (see surfaceMaterial).
+  const materialSpecs = {
+    asphalt: [THREE.MeshStandardMaterial, { normalScale: 0.9, metalness: 0.0, envMapIntensity: 0.55 }],
+    water: [THREE.MeshPhysicalMaterial, { normalScale: 0.85, metalness: 0.3, transparent: true, opacity: 0.88, envMapIntensity: 1.6, emissiveFromMap: '#0b4b5c', emissiveIntensity: 0.4, clearcoat: 1, clearcoatRoughness: 0.05 }],
+    mud: [THREE.MeshStandardMaterial, { normalScale: 1.0, metalness: 0.02, envMapIntensity: 0.35 }],
+    ice: [THREE.MeshPhysicalMaterial, { normalScale: 0.75, metalness: 0.1, transparent: true, opacity: 0.9, envMapIntensity: 1.7, clearcoat: 1, clearcoatRoughness: 0.04 }],
+    oil: [THREE.MeshPhysicalMaterial, { normalScale: 0.6, metalness: 0.5, envMapIntensity: 2.0, clearcoat: 1, clearcoatRoughness: 0.03 }],
+    steel: [THREE.MeshStandardMaterial, { normalScale: 0.9, metalness: 0.85, envMapIntensity: 1.2 }],
+    glass: [THREE.MeshPhysicalMaterial, { normalScale: 0.7, metalness: 0.2, transparent: true, opacity: 0.62, envMapIntensity: 1.9, clearcoat: 1, clearcoatRoughness: 0.03, emissiveFromMap: '#155a6e', emissiveIntensity: 0.55 }],
   };
+  const materials = {};
+  for (const key of surfaceKeys) {
+    if (tex[key]) materials[key] = surfaceMaterial(materialSpecs[key][0], tex[key], materialSpecs[key][1]);
+  }
 
   for (const [type, B] of Object.entries(buckets)) {
     if (!B.pos.length) continue;
@@ -489,14 +511,18 @@ function addRoad(scene, track, circuit, state) {
     scene.add(mesh);
   }
 
-  // Scrolling glossy textures.
-  if (tex.water) state.scroll.push({ tex: tex.water, sx: 0.032, sy: 0.012 });
-  if (tex.glass) state.scroll.push({ tex: tex.glass, sx: 0.018, sy: 0.004 });
-  if (tex.oil) state.scroll.push({ tex: tex.oil, sx: 0.002, sy: 0.01 });
+  // Scrolling glossy textures: colour, normal and roughness maps move together.
+  const scrollSurface = (surf, sx, sy) => {
+    if (!surf) return;
+    for (const t of [surf.map, surf.normalMap, surf.roughnessMap]) if (t) state.scroll.push({ tex: t, sx, sy });
+  };
+  scrollSurface(tex.water, 0.032, 0.012);
+  scrollSurface(tex.glass, 0.018, 0.004);
+  scrollSurface(tex.oil, 0.002, 0.01);
 
-  // Lane paint.
-  const whiteMat = new THREE.MeshBasicMaterial({ color: 0xece8dc, transparent: true, opacity: 0.82 });
-  const amberMat = new THREE.MeshBasicMaterial({ color: 0xffc24a, transparent: true, opacity: 0.62 });
+  // Lane paint: worn canvas strips with chipped alpha.
+  const whiteMat = new THREE.MeshBasicMaterial({ map: makePaintTexture('#e9e4d6'), transparent: true, opacity: 0.9, depthWrite: false });
+  const amberMat = new THREE.MeshBasicMaterial({ map: makePaintTexture('#ffc24a'), transparent: true, opacity: 0.86, depthWrite: false });
   for (const side of [-1, 1]) {
     const edge = new THREE.Mesh(ribbonGeometry(track, side * (hw - 0.62) - 0.09, side * (hw - 0.62) + 0.09, 0.055, { uvScale: 8 }), whiteMat);
     scene.add(edge);
@@ -513,8 +539,8 @@ function addRoad(scene, track, circuit, state) {
   scene.add(center);
 
   // Barrier walls and neon top strips.
-  const barrierTex = makeBarrierTexture(circuit.accent);
-  const barrierMat = new THREE.MeshStandardMaterial({ map: barrierTex, roughness: 0.5, metalness: 0.55, side: THREE.DoubleSide, envMapIntensity: 0.6 });
+  const barrierTex = createBarrierTextures(circuit.accent);
+  const barrierMat = surfaceMaterial(THREE.MeshStandardMaterial, barrierTex, { normalScale: 0.7, metalness: 0.55, side: THREE.DoubleSide, envMapIntensity: 0.6 });
   const neonMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(circuit.accent).multiplyScalar(2.1), side: THREE.DoubleSide });
   const neonInnerMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(circuit.accent2).multiplyScalar(1.7), side: THREE.DoubleSide });
   for (const side of [-1, 1]) {
@@ -747,7 +773,7 @@ function addMountainRing(scene, track, circuit, theme, rand) {
   if (cfg.kind === 'spires') {
     const geo = new THREE.ConeGeometry(1, 1, 5);
     geo.translate(0, 0.5, 0);
-    const mat = new THREE.MeshStandardMaterial({ color: cfg.color, roughness: 1, metalness: 0, flatShading: true });
+    const mat = new THREE.MeshStandardMaterial({ map: makeRockTexture(cfg.color, { snow: cfg.snow || 0 }), roughness: 1, metalness: 0, flatShading: true });
     const list = [];
     for (let i = 0; i < cfg.count * 2; i++) {
       const a = (i / (cfg.count * 2)) * Math.PI * 2 + rand() * 0.2;
@@ -760,7 +786,7 @@ function addMountainRing(scene, track, circuit, theme, rand) {
   } else if (cfg.kind === 'mesas') {
     const geo = new THREE.CylinderGeometry(0.8, 1.05, 1, 7, 2);
     geo.translate(0, 0.5, 0);
-    const mat = new THREE.MeshStandardMaterial({ color: cfg.color, roughness: 1, flatShading: true });
+    const mat = new THREE.MeshStandardMaterial({ map: makeRockTexture(cfg.color), roughness: 1, flatShading: true });
     const list = [];
     for (let i = 0; i < cfg.count; i++) {
       const a = (i / cfg.count) * Math.PI * 2 + rand() * 0.18;
@@ -771,7 +797,7 @@ function addMountainRing(scene, track, circuit, theme, rand) {
     }
     addInstances(group, geo, mat, list, 'mountain-mesas');
   } else if (cfg.kind === 'volcano') {
-    const mat = new THREE.MeshStandardMaterial({ color: cfg.color, roughness: 1, flatShading: true });
+    const mat = new THREE.MeshStandardMaterial({ map: makeRockTexture(cfg.color), roughness: 1, flatShading: true });
     for (let i = 0; i < cfg.count; i++) {
       const a = (i / cfg.count) * Math.PI * 2 + rand() * 0.2;
       const rad = 470 + rand() * 210;
@@ -794,11 +820,11 @@ function addMountainRing(scene, track, circuit, theme, rand) {
 function addCityProps(scene, track, circuit, rand, state) {
   const N = track.sampleCount;
   const hw = track.halfWidth;
-  const warmWindow = makeWindowTexture('#ffb36b', 0);
-  const coolWindow = makeWindowTexture('#9be8ff', 1);
+  const warmWindow = createWindowTextures(0);
+  const coolWindow = createWindowTextures(1);
   const roofMat = new THREE.MeshStandardMaterial({ color: '#11131b', roughness: 0.85, metalness: 0.2 });
-  const sideWarm = new THREE.MeshStandardMaterial({ map: warmWindow, emissiveMap: warmWindow, emissive: new THREE.Color('#ffffff'), emissiveIntensity: 1.25, roughness: 0.72, metalness: 0.25, envMapIntensity: 0.4 });
-  const sideCool = new THREE.MeshStandardMaterial({ map: coolWindow, emissiveMap: coolWindow, emissive: new THREE.Color('#ffffff'), emissiveIntensity: 1.15, roughness: 0.72, metalness: 0.25, envMapIntensity: 0.4 });
+  const sideWarm = new THREE.MeshStandardMaterial({ map: warmWindow.map, emissiveMap: warmWindow.emissiveMap, emissive: new THREE.Color('#ffffff'), emissiveIntensity: 1.45, roughness: 0.66, metalness: 0.3, envMapIntensity: 0.5 });
+  const sideCool = new THREE.MeshStandardMaterial({ map: coolWindow.map, emissiveMap: coolWindow.emissiveMap, emissive: new THREE.Color('#ffffff'), emissiveIntensity: 1.35, roughness: 0.66, metalness: 0.3, envMapIntensity: 0.5 });
   const warmList = [];
   const coolList = [];
   for (let i = 8; i < N; i += 9) {
@@ -821,8 +847,12 @@ function addCityProps(scene, track, circuit, rand, state) {
   addInstances(scene, unitBox, faceMatsWarm, warmList, 'city-warm');
   addInstances(scene, unitBox, faceMatsCool, coolList, 'city-cool');
 
-  // Distant skyline.
-  const skyMat = new THREE.MeshStandardMaterial({ color: '#1c1124', roughness: 0.9, metalness: 0.1 });
+  // Distant skyline: the same facade window maps tiled 2 x 2 so far towers show many small windows.
+  const skyMap = warmWindow.map.clone();
+  const skyGlow = warmWindow.emissiveMap.clone();
+  for (const t of [skyMap, skyGlow]) { t.repeat.set(2, 2); t.needsUpdate = true; }
+  const skyMat = new THREE.MeshStandardMaterial({ map: skyMap, emissiveMap: skyGlow, emissive: new THREE.Color('#ffd2a8'), emissiveIntensity: 0.9, roughness: 0.9, metalness: 0.1, envMapIntensity: 0.4 });
+  const skyRoof = new THREE.MeshStandardMaterial({ color: '#1c1124', roughness: 0.9, metalness: 0.1 });
   const farList = [];
   for (let i = 0; i < 36; i++) {
     const a = (i / 36) * Math.PI * 2 + rand() * 0.15;
@@ -830,7 +860,7 @@ function addCityProps(scene, track, circuit, rand, state) {
     const h = 55 + rand() * 130;
     farList.push({ pos: [Math.cos(a) * rad, GROUND_Y - 2, Math.sin(a) * rad], rot: [0, rand() * 3, 0], scale: [20 + rand() * 20, h, 20 + rand() * 20] });
   }
-  addInstances(scene, unitBox, skyMat, farList, 'skyline');
+  addInstances(scene, unitBox, [skyMat, skyMat, skyRoof, skyRoof, skyMat, skyMat], farList, 'skyline');
 
   // Shipping containers.
   const containerGeo = new THREE.BoxGeometry(1, 1, 1);
@@ -850,7 +880,7 @@ function addCityProps(scene, track, circuit, rand, state) {
     }
   }
   buckets.forEach((list, idx) => {
-    const mat = new THREE.MeshStandardMaterial({ color: palette[idx], roughness: 0.62, metalness: 0.42, envMapIntensity: 0.5 });
+    const mat = new THREE.MeshStandardMaterial({ map: makeContainerTexture(palette[idx]), roughness: 0.62, metalness: 0.42, envMapIntensity: 0.5 });
     addInstances(scene, containerGeo, mat, list, 'containers');
   });
 
@@ -894,9 +924,9 @@ function addCanyonProps(scene, track, circuit, rand, state) {
   const N = track.sampleCount;
   const hw = track.halfWidth;
   const mesaMats = [
-    new THREE.MeshStandardMaterial({ color: '#7c3a25', roughness: 1, flatShading: true }),
-    new THREE.MeshStandardMaterial({ color: '#57271c', roughness: 1, flatShading: true }),
-    new THREE.MeshStandardMaterial({ color: '#b06032', roughness: 1, flatShading: true }),
+    new THREE.MeshStandardMaterial({ map: makeRockTexture('#7c3a25'), roughness: 1, flatShading: true }),
+    new THREE.MeshStandardMaterial({ map: makeRockTexture('#57271c'), roughness: 1, flatShading: true }),
+    new THREE.MeshStandardMaterial({ map: makeRockTexture('#b06032'), roughness: 1, flatShading: true }),
   ];
   const mesaGeo = new THREE.CylinderGeometry(0.82, 1.1, 1, 7, 2);
   mesaGeo.translate(0, 0.5, 0);
@@ -917,7 +947,7 @@ function addCanyonProps(scene, track, circuit, rand, state) {
   // Sharp rock spires closer to the circuit.
   const spireGeo = new THREE.ConeGeometry(1, 1, 5);
   spireGeo.translate(0, 0.5, 0);
-  const spireMat = new THREE.MeshStandardMaterial({ color: '#48211a', roughness: 1, flatShading: true });
+  const spireMat = new THREE.MeshStandardMaterial({ map: makeRockTexture('#48211a'), roughness: 1, flatShading: true });
   const spires = [];
   for (let i = 0; i < 70; i++) {
     const f = track.samples[Math.floor(rand() * N)];
@@ -967,7 +997,7 @@ function addStormProps(scene, track, circuit, rand, state) {
     buckets[i % palette.length].push({ pos: [p.x, y, p.z], rot: [0, rot, 0], scale: [2.7, 2.65, 6.3] });
   }
   buckets.forEach((list, idx) => {
-    const mat = new THREE.MeshStandardMaterial({ color: palette[idx], roughness: 0.55, metalness: 0.45, envMapIntensity: 0.7 });
+    const mat = new THREE.MeshStandardMaterial({ map: makeContainerTexture(palette[idx]), roughness: 0.62, metalness: 0.42, envMapIntensity: 0.55 });
     addInstances(scene, containerGeo, mat, list, 'storm-containers');
   });
 
@@ -978,6 +1008,7 @@ function addStormProps(scene, track, circuit, rand, state) {
   ];
   const deckMat = new THREE.MeshStandardMaterial({ color: '#5b616b', roughness: 0.65, metalness: 0.4 });
   const winMat = new THREE.MeshBasicMaterial({ color: new THREE.Color('#7ff3ff').multiplyScalar(1.8) });
+  const cargoMats = palette.map((c) => new THREE.MeshStandardMaterial({ map: makeContainerTexture(c), roughness: 0.62, metalness: 0.42, envMapIntensity: 0.55 }));
   [0.17, 0.47, 0.77].forEach((t, i) => {
     const f = track.frameAt(t * track.length);
     const side = i % 2 ? -1 : 1;
@@ -1008,7 +1039,7 @@ function addStormProps(scene, track, circuit, rand, state) {
     win.position.set(0, 8.6, -5.44);
     g.add(win);
     for (let k = 0; k < 5; k++) {
-      const c = new THREE.Mesh(new THREE.BoxGeometry(2.2, 2.0, 4.4), new THREE.MeshStandardMaterial({ color: palette[(i + k) % palette.length], roughness: 0.6, metalness: 0.4 }));
+      const c = new THREE.Mesh(new THREE.BoxGeometry(2.2, 2.0, 4.4), cargoMats[(i + k) % palette.length]);
       c.position.set(k % 2 ? -1.6 : 1.5, 5.0 + (k > 2 ? 2.0 : 0), 0.5 + (k % 3) * 5.6 - 3.5);
       g.add(c);
     }
@@ -1058,7 +1089,7 @@ function addStormProps(scene, track, circuit, rand, state) {
 function addLavaProps(scene, track, circuit, rand, state) {
   const N = track.sampleCount;
   const hw = track.halfWidth;
-  const basaltMat = new THREE.MeshStandardMaterial({ color: '#171113', roughness: 0.96, metalness: 0.1, flatShading: true });
+  const basaltMat = new THREE.MeshStandardMaterial({ map: makeRockTexture('#171113'), roughness: 0.96, metalness: 0.1, flatShading: true });
   const spireGeo = new THREE.ConeGeometry(1, 1, 6);
   spireGeo.translate(0, 0.5, 0);
   const spires = [];
@@ -1156,7 +1187,7 @@ function addIceProps(scene, track, circuit, rand, state) {
   }
   addInstances(scene, crystalGeo, crystalMat, crystals, 'ice-crystals');
 
-  const rockMat = new THREE.MeshStandardMaterial({ color: '#1b2a3c', roughness: 0.96, metalness: 0.05, flatShading: true });
+  const rockMat = new THREE.MeshStandardMaterial({ map: makeRockTexture('#1b2a3c', { snow: 0.85 }), roughness: 0.96, metalness: 0.05, flatShading: true });
   const rockGeo = new THREE.ConeGeometry(1, 1, 6);
   rockGeo.translate(0, 0.5, 0);
   const rocks = [];
@@ -1172,9 +1203,9 @@ function addIceProps(scene, track, circuit, rand, state) {
   addInstances(scene, rockGeo, rockMat, rocks, 'ice-rocks');
 
   // Frozen research towers.
-  const coolWindow = makeWindowTexture('#9be8ff', 1);
+  const coolWindow = createWindowTextures(1);
   const roofMat = new THREE.MeshStandardMaterial({ color: '#0e1b2a', roughness: 0.85, metalness: 0.2 });
-  const sideMat = new THREE.MeshStandardMaterial({ map: coolWindow, emissiveMap: coolWindow, emissive: new THREE.Color('#bff0ff'), emissiveIntensity: 1.0, roughness: 0.75, metalness: 0.2 });
+  const sideMat = new THREE.MeshStandardMaterial({ map: coolWindow.map, emissiveMap: coolWindow.emissiveMap, emissive: new THREE.Color('#bff0ff'), emissiveIntensity: 1.1, roughness: 0.66, metalness: 0.25, envMapIntensity: 0.5 });
   const unitBox = new THREE.BoxGeometry(1, 1, 1);
   unitBox.translate(0, 0.5, 0);
   const list = [];
@@ -1357,16 +1388,18 @@ export function buildRaceScene(track, circuit, envMap = null) {
   scene.add(rim);
 
   // Ground plane.
-  const groundTex = makeGroundTexture(theme.ground.kind, circuit.accent, circuit.accent2);
-  groundTex.repeat.set(16, 16);
-  if (theme.ground.scroll[0] || theme.ground.scroll[1]) state.scroll.push({ tex: groundTex, sx: theme.ground.scroll[0], sy: theme.ground.scroll[1] });
-  const groundMat = new THREE.MeshStandardMaterial({
-    map: groundTex,
+  const groundTex = createGroundTextures(theme.ground.kind, circuit.accent, circuit.accent2);
+  const groundMaps = [groundTex.map, groundTex.normalMap, groundTex.roughnessMap];
+  for (const t of groundMaps) if (t) t.repeat.set(16, 16);
+  if (theme.ground.scroll[0] || theme.ground.scroll[1]) {
+    for (const t of groundMaps) if (t) state.scroll.push({ tex: t, sx: theme.ground.scroll[0], sy: theme.ground.scroll[1] });
+  }
+  const groundMat = surfaceMaterial(THREE.MeshStandardMaterial, groundTex, {
+    normalScale: 1.0,
     roughness: theme.ground.roughness,
     metalness: theme.ground.metalness,
     envMapIntensity: theme.ground.env || 0.5,
-    emissive: theme.ground.emissive ? new THREE.Color('#ffffff') : new THREE.Color('#000000'),
-    emissiveMap: theme.ground.emissive ? groundTex : null,
+    emissiveFromMap: theme.ground.emissive ? '#ffffff' : null,
     emissiveIntensity: theme.ground.emissive || 0,
   });
   const groundGeo = new THREE.PlaneGeometry(3600, 3600, 1, 1);

@@ -1,6 +1,12 @@
-// Procedural canvas art for signs, road surfaces, buildings and particles.
-// Keeping textures as generated CanvasTextures means the game ships with zero
+// Procedural art for road surfaces, buildings, signs, vehicles and the showroom stage.
+// Keeping textures as generated canvases means the game ships with zero
 // external image dependencies beyond the six driver portraits.
+//
+// Realism: each surface is baked from tileable noise fields into up to three maps:
+//   map           colour (sRGB CanvasTexture)
+//   normalMap     tangent-space bumps built from the height field (DataTexture)
+//   roughnessMap  gloss variation: wet patches, rubbered tire tracks, rust (DataTexture)
+// Normal and roughness maps are linear data, so they use DataTexture (no sRGB).
 
 import * as THREE from 'three';
 
@@ -77,425 +83,853 @@ export function makeRadialDotTexture() {
   }, { clampS: true, clampT: true });
 }
 
-export function createRoadTextures() {
+// ---------------------------------------------------------------------------
+// Tileable noise fields and surface baking
+// ---------------------------------------------------------------------------
+
+const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+const sstep = (e0, e1, x) => { const t = clamp01((x - e0) / (e1 - e0)); return t * t * (3 - 2 * t); };
+const mixNum = (a, b, t) => a + (b - a) * t;
+// Ridge value: 1 along the zero-crossing of a noise field (cracks, veins, creases).
+const ridge = (f, i) => 1 - Math.abs(f[i] * 2 - 1);
+
+function hexRgb(hex) {
+  const h = hex.replace('#', '');
+  return [parseInt(h.slice(0, 2), 16) / 255, parseInt(h.slice(2, 4), 16) / 255, parseInt(h.slice(4, 6), 16) / 255];
+}
+
+function shadeHex(hex, f) {
+  const [r, g, b] = hexRgb(hex);
+  return `rgb(${Math.round(r * 255 * f)},${Math.round(g * 255 * f)},${Math.round(b * 255 * f)})`;
+}
+
+function randField(count, seed) {
+  const out = new Float32Array(count);
+  let s = (seed >>> 0) || 1;
+  for (let i = 0; i < count; i++) { s = (s * 1664525 + 1013904223) >>> 0; out[i] = s / 4294967296; }
+  return out;
+}
+
+// Tileable value noise on a cellsX x cellsY lattice, smoothly upsampled to w x h.
+function noiseField(w, h, cellsX, cellsY, seed) {
+  const grid = new Float32Array(cellsX * cellsY);
+  let s = (seed >>> 0) || 1;
+  for (let i = 0; i < grid.length; i++) { s = (s * 1664525 + 1013904223) >>> 0; grid[i] = s / 4294967296; }
+  const out = new Float32Array(w * h);
+  const sx = cellsX / w, sy = cellsY / h;
+  for (let y = 0; y < h; y++) {
+    const fy = (y + 0.5) * sy, iy = Math.floor(fy), ty0 = fy - iy, ty = ty0 * ty0 * (3 - 2 * ty0);
+    const r0 = (iy % cellsY) * cellsX, r1 = ((iy + 1) % cellsY) * cellsX;
+    for (let x = 0; x < w; x++) {
+      const fx = (x + 0.5) * sx, ix = Math.floor(fx), tx0 = fx - ix, tx = tx0 * tx0 * (3 - 2 * tx0);
+      const c0 = ix % cellsX, c1 = (ix + 1) % cellsX;
+      const a = grid[r0 + c0], b = grid[r0 + c1], c = grid[r1 + c0], d = grid[r1 + c1];
+      out[y * w + x] = a + (b - a) * tx + (c - a + (a - b - c + d) * tx) * ty;
+    }
+  }
+  return out;
+}
+
+// Fractal sum of tileable value noise. layers: [[cellsX, cellsY, amp], ...]
+function fbmField(w, h, seed, layers) {
+  const acc = new Float32Array(w * h);
+  let total = 0;
+  for (let k = 0; k < layers.length; k++) {
+    const [cx, cy, amp] = layers[k];
+    const f = noiseField(w, h, cx, cy, seed + k * 7919);
+    for (let i = 0; i < acc.length; i++) acc[i] += f[i] * amp;
+    total += amp;
+  }
+  const inv = 1 / total;
+  for (let i = 0; i < acc.length; i++) acc[i] *= inv;
+  return acc;
+}
+
+function dataTexture(data, w, h, srgb, aniso) {
+  const tex = new THREE.DataTexture(data, w, h, THREE.RGBAFormat);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.generateMipmaps = true;
+  tex.anisotropy = aniso;
+  tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// Tangent-space normal map from a height field (rows written bottom-up to match
+// the flipped CanvasTexture albedo).
+function normalTexture(height, w, h, strength, aniso) {
+  const data = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    const ym = ((y - 1 + h) % h) * w, yp = ((y + 1) % h) * w, yc = y * w;
+    const dy0 = (h - 1 - y) * w;
+    for (let x = 0; x < w; x++) {
+      const xm = (x - 1 + w) % w, xp = (x + 1) % w;
+      const dx = (height[yc + xp] - height[yc + xm]) * strength;
+      const dy = (height[yp + x] - height[ym + x]) * strength;
+      const nx = -dx, ny = dy;
+      const il = 1 / Math.sqrt(nx * nx + ny * ny + 1);
+      const o = (dy0 + x) * 4;
+      data[o] = (nx * il * 0.5 + 0.5) * 255;
+      data[o + 1] = (ny * il * 0.5 + 0.5) * 255;
+      data[o + 2] = (il * 0.5 + 0.5) * 255;
+      data[o + 3] = 255;
+    }
+  }
+  return dataTexture(data, w, h, false, aniso);
+}
+
+function roughTexture(rough, w, h, aniso) {
+  const data = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    const src = y * w, dst = (h - 1 - y) * w;
+    for (let x = 0; x < w; x++) {
+      const v = clamp01(rough[src + x]) * 255;
+      const o = (dst + x) * 4;
+      data[o] = v; data[o + 1] = v; data[o + 2] = v; data[o + 3] = 255;
+    }
+  }
+  return dataTexture(data, w, h, false, aniso);
+}
+
+// Bake one surface: shade(x, y, u, v, i, px) fills px.r/g/b (0..255), px.h (height)
+// and px.rough (0..1). Optional after(ctx, w, h) draws vector details on the albedo.
+function bakeSurface(w, h, shade, opts = {}) {
+  const { after = null, normalStrength = 2, noNormal = false, noRough = false, noColor = false, aniso = 8 } = opts;
+  let canvas = null, ctx = null, img = null, data = null;
+  if (!noColor) {
+    canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = h;
+    ctx = canvas.getContext('2d');
+    img = ctx.createImageData(w, h);
+    data = img.data;
+  }
+  const height = noNormal ? null : new Float32Array(w * h);
+  const rough = noRough ? null : new Float32Array(w * h);
+  const px = { r: 0, g: 0, b: 0, a: 255, h: 0.5, rough: 0.8 };
+  for (let y = 0; y < h; y++) {
+    const v = y / h;
+    for (let x = 0; x < w; x++) {
+      px.a = 255; px.h = 0.5; px.rough = 0.8;
+      shade(x, y, x / w, v, y * w + x, px);
+      const i = y * w + x;
+      if (height) height[i] = px.h;
+      if (rough) rough[i] = px.rough;
+      if (!data) continue;
+      const o = i * 4;
+      data[o] = px.r < 0 ? 0 : px.r > 255 ? 255 : px.r;
+      data[o + 1] = px.g < 0 ? 0 : px.g > 255 ? 255 : px.g;
+      data[o + 2] = px.b < 0 ? 0 : px.b > 255 ? 255 : px.b;
+      data[o + 3] = px.a;
+    }
+  }
+  if (ctx) {
+    ctx.putImageData(img, 0, 0);
+    if (after) after(ctx, w, h);
+  }
+  const res = {};
+  if (data) {
+    const map = new THREE.CanvasTexture(canvas);
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.wrapS = THREE.RepeatWrapping;
+    map.wrapT = THREE.RepeatWrapping;
+    map.anisotropy = aniso;
+    res.map = map;
+  }
+  if (height) res.normalMap = normalTexture(height, w, h, normalStrength, aniso);
+  if (rough) res.roughnessMap = roughTexture(rough, w, h, aniso);
+  return res;
+}
+
+// ---------------------------------------------------------------------------
+// Road surfaces: asphalt, water, mud, ice, oil, steel, glass
+// ---------------------------------------------------------------------------
+
+export function createRoadTextures(keys = null) {
   const textures = {};
-  const mk = (draw) => makeCanvasTexture(256, 256, draw, { repeat: [1, 1] });
+  const S = 512;
+  const want = (key) => !keys || keys.includes(key);
 
-  textures.asphalt = mk((ctx, w, h) => {
-    const rand = mulberry32(11);
-    ctx.fillStyle = '#282b33';
-    ctx.fillRect(0, 0, w, h);
-    for (let i = 0; i < 26; i++) {
-      ctx.fillStyle = `rgba(${20 + rand() * 28},${22 + rand() * 30},${28 + rand() * 34},0.4)`;
-      ctx.fillRect(rand() * w, rand() * h, 28 + rand() * 80, 14 + rand() * 40);
-    }
-    speckle(ctx, w, h, rand, 2400, ['rgba(255,255,255,0.08)', 'rgba(0,0,0,0.35)', 'rgba(160,170,190,0.12)', 'rgba(90,95,110,0.25)'], 1, 3.4);
-    ctx.strokeStyle = 'rgba(8,9,12,0.6)';
-    ctx.lineWidth = 1.4;
-    for (let i = 0; i < 7; i++) {
-      let x = rand() * w;
-      let y = rand() * h;
-      ctx.beginPath();
-      ctx.moveTo(x, y);
-      for (let k = 0; k < 5; k++) {
-        x += (rand() - 0.5) * 36;
-        y += 12 + rand() * 24;
-        ctx.lineTo(x, y);
+  // ---- Asphalt (1024): aggregate stones, rubbered wheel tracks, tar cracks.
+  if (want('asphalt')) {
+    const A = 1024;
+    const big = fbmField(A, A, 1101, [[3, 3, 0.5], [7, 7, 0.3], [15, 15, 0.2]]);
+    const med = fbmField(A, A, 1102, [[24, 24, 0.6], [52, 52, 0.4]]);
+    const grit = noiseField(A, A, 300, 300, 1103);
+    const stones = noiseField(A, A, 120, 120, 1104);
+    const crackF = fbmField(A, A, 1105, [[4, 4, 0.5], [9, 9, 0.3], [19, 19, 0.2]]);
+    const hairF = fbmField(A, A, 1106, [[12, 12, 0.5], [25, 25, 0.3], [51, 51, 0.2]]);
+    const grainPx = randField(A * A, 1107);
+    textures.asphalt = bakeSurface(A, A, (x, y, u, v, i, px) => {
+      const track = Math.exp(-(((v - 0.285) / 0.06) ** 2)) + Math.exp(-(((v - 0.715) / 0.06) ** 2));
+      const wear = track > 1 ? 1 : track;
+      let g = 0.125 + big[i] * 0.11 + (med[i] - 0.5) * 0.09;
+      // aggregate stones: light chips and dark pits
+      const st = grit[i] - 0.5;
+      g += st * (st > 0 ? 0.30 : 0.18) * (1 - 0.55 * wear);
+      const chip = stones[i] > 0.80 ? (stones[i] - 0.80) * 2.6 : stones[i] < 0.22 ? -(0.22 - stones[i]) * 1.8 : 0;
+      g += chip * 0.55 * (1 - 0.5 * wear);
+      g += (grainPx[i] - 0.5) * 0.07 * (1 - 0.5 * wear);
+      // tar cracks
+      const crack = Math.max(sstep(0.958, 0.998, ridge(crackF, i)), sstep(0.975, 1.0, ridge(hairF, i)) * 0.72);
+      g *= 1 - 0.74 * crack;
+      g *= 1 - 0.13 * wear;
+      const warm = (big[i] - 0.5) * 0.035 + (med[i] - 0.5) * 0.02;
+      px.r = (g + warm) * 240; px.g = g * 250; px.b = (g - warm * 0.8) * 283;
+      px.h = 0.5 + st * 0.55 * (1 - 0.5 * wear) + (stones[i] - 0.5) * 0.5 - crack * 0.95 + (grainPx[i] - 0.5) * 0.30 * (1 - 0.5 * wear) + (big[i] - 0.5) * 0.16;
+      px.rough = 0.88 - 0.26 * wear + (med[i] - 0.5) * 0.20 + crack * 0.08;
+    }, { normalStrength: 3.2 });
+  }
+
+  // ---- Water: wind ripples, bright crests and sparse foam.
+  if (want('water')) {
+    const big = fbmField(S, S, 2101, [[5, 7, 0.5], [11, 17, 0.3], [24, 33, 0.2]]);
+    const ripple = fbmField(S, S, 2102, [[26, 26, 0.5], [52, 52, 0.3], [104, 104, 0.2]]);
+    const fine = noiseField(S, S, 128, 128, 2103);
+    const foamF = fbmField(S, S, 2104, [[10, 14, 0.6], [24, 30, 0.4]]);
+    const glint = randField(S * S, 2105);
+    textures.water = bakeSurface(S, S, (x, y, u, v, i, px) => {
+      const crest = sstep(0.56, 0.78, big[i]);
+      const foam = sstep(0.70, 0.84, foamF[i]) * sstep(0.4, 0.8, big[i]);
+      const g0 = 0.16 + big[i] * 0.26 + (ripple[i] - 0.5) * 0.18;
+      let r = g0 * 0.12, g = g0 * 0.68 + crest * 0.10, b = g0 * 1.0 + crest * 0.16;
+      const ridgeL = sstep(0.62, 0.82, ripple[i]);
+      r += ridgeL * 0.14; g += ridgeL * 0.24; b += ridgeL * 0.24;
+      const sp = glint[i] > 0.992 ? (glint[i] - 0.992) * 90 : 0;
+      r += sp * 0.6 + foam * 0.42; g += sp * 0.6 + foam * 0.44; b += sp * 0.6 + foam * 0.46;
+      px.r = r * 255; px.g = g * 255; px.b = b * 255;
+      px.h = 0.5 + (big[i] - 0.5) * 0.8 + (ripple[i] - 0.5) * 0.55 + (fine[i] - 0.5) * 0.2;
+      px.rough = 0.10 + crest * 0.10 + foam * 0.35 + (fine[i] - 0.5) * 0.05;
+    }, { normalStrength: 4.2 });
+  }
+
+  // ---- Mud: ruts, drying cracks, pebbles and mirror-flat puddles in low spots.
+  if (want('mud')) {
+    const big = fbmField(S, S, 3101, [[4, 4, 0.5], [9, 9, 0.3], [19, 19, 0.2]]);
+    const wetF = fbmField(S, S, 3102, [[4, 6, 0.45], [9, 13, 0.35], [20, 28, 0.2]]);
+    const peb = noiseField(S, S, 150, 150, 3103);
+    const fine = fbmField(S, S, 3104, [[40, 40, 0.6], [96, 96, 0.4]]);
+    const crackF = fbmField(S, S, 3105, [[8, 8, 0.55], [19, 19, 0.45]]);
+    const grain = randField(S * S, 3106);
+    textures.mud = bakeSurface(S, S, (x, y, u, v, i, px) => {
+      const rut = Math.exp(-(((v - 0.285) / 0.06) ** 2)) + Math.exp(-(((v - 0.715) / 0.06) ** 2));
+      const rutW = rut > 1 ? 1 : rut;
+      const pud = sstep(0.47, 0.42, wetF[i]);
+      const damp = sstep(0.53, 0.45, wetF[i]) - pud;
+      const t = clamp01(big[i] * 0.6 + (fine[i] - 0.5) * 0.5 + 0.2);
+      let r = 0.20 + t * 0.30, g = 0.125 + t * 0.20, b = 0.07 + t * 0.115;
+      if (peb[i] > 0.84) { const p = (peb[i] - 0.84) * 3.5; r += p * 0.38; g += p * 0.32; b += p * 0.22; }
+      else if (peb[i] < 0.14) { const p = (0.14 - peb[i]) * 2.4; r -= p * 0.2; g -= p * 0.15; b -= p * 0.1; }
+      const crack = sstep(0.93, 0.995, ridge(crackF, i)) * (1 - damp) * (1 - pud);
+      r *= 1 - 0.7 * crack; g *= 1 - 0.7 * crack; b *= 1 - 0.7 * crack;
+      const wet = clamp01(rutW * 0.75 + damp);
+      r *= 1 - 0.42 * wet; g *= 1 - 0.42 * wet; b *= 1 - 0.40 * wet;
+      r = mixNum(r, 0.045, pud); g = mixNum(g, 0.034, pud); b = mixNum(b, 0.022, pud);
+      const gr = (grain[i] - 0.5) * 0.05 * (1 - pud) * (1 - 0.5 * rutW);
+      px.r = (r + gr) * 255; px.g = (g + gr) * 255; px.b = (b + gr) * 255;
+      px.h = 0.5 + (big[i] - 0.5) * 0.35 + (fine[i] - 0.5) * 0.4 * (1 - pud) + (peb[i] - 0.5) * 0.45 * (1 - pud) - rutW * 0.45 * (1 - pud) - crack * 0.5 - pud * 0.3;
+      px.rough = 0.94 - pud * 0.86 - damp * 0.5 - rutW * 0.35;
+    }, { normalStrength: 4.5 });
+  }
+
+  // ---- Ice: deep teal to pale sky, fracture lines, frost patches, skate scratches.
+  if (want('ice')) {
+    const big = fbmField(S, S, 4101, [[3, 3, 0.5], [7, 7, 0.3], [15, 15, 0.2]]);
+    const depth = fbmField(S, S, 4102, [[5, 5, 0.6], [11, 11, 0.4]]);
+    const crackF = fbmField(S, S, 4103, [[4, 4, 0.5], [9, 9, 0.3], [19, 19, 0.2]]);
+    const fineCrack = fbmField(S, S, 4104, [[14, 14, 0.55], [29, 29, 0.45]]);
+    const frost = fbmField(S, S, 4105, [[8, 8, 0.5], [17, 17, 0.3], [34, 34, 0.2]]);
+    const scratch = noiseField(S, S, 5, 90, 4106);
+    const bubble = noiseField(S, S, 110, 110, 4107);
+    textures.ice = bakeSurface(S, S, (x, y, u, v, i, px) => {
+      const t = clamp01(big[i] * 0.7 + depth[i] * 0.45 - 0.1);
+      let r = mixNum(0.42, 0.76, t), g = mixNum(0.68, 0.90, t), b = mixNum(0.82, 0.97, t);
+      const bub = bubble[i] > 0.9 ? (bubble[i] - 0.9) * 4 : 0;
+      r += bub * 0.3; g += bub * 0.3; b += bub * 0.3;
+      const fr = sstep(0.58, 0.82, frost[i]);
+      r = mixNum(r, 0.88, fr * 0.55); g = mixNum(g, 0.95, fr * 0.55); b = mixNum(b, 0.99, fr * 0.55);
+      const c1 = sstep(0.93, 0.997, ridge(crackF, i));
+      const c2 = sstep(0.955, 0.998, ridge(fineCrack, i)) * 0.8;
+      const cr = Math.max(c1, c2);
+      r = mixNum(r, 1.0, cr * 0.9); g = mixNum(g, 1.0, cr * 0.92); b = mixNum(b, 1.0, cr * 0.95);
+      const sc = sstep(0.74, 0.96, scratch[i]) * (1 - cr) * 0.55;
+      r = mixNum(r, 0.97, sc); g = mixNum(g, 0.99, sc); b = mixNum(b, 1.0, sc);
+      px.r = r * 255; px.g = g * 255; px.b = b * 255;
+      px.h = 0.5 + (frost[i] - 0.5) * 0.25 + (big[i] - 0.5) * 0.2 - cr * 0.8 - sc * 0.3 + (depth[i] - 0.5) * 0.15;
+      px.rough = 0.07 + fr * 0.45 + cr * 0.18 + sc * 0.22 + (big[i] - 0.5) * 0.08;
+    }, { normalStrength: 3.2 });
+  }
+
+  // ---- Oil: black slick with rainbow sheen patches and wet glints.
+  if (want('oil')) {
+    const big = fbmField(S, S, 5101, [[4, 4, 0.5], [9, 9, 0.3], [19, 19, 0.2]]);
+    const sheen = fbmField(S, S, 5102, [[3, 5, 0.5], [8, 12, 0.5]]);
+    const swirl = fbmField(S, S, 5103, [[6, 6, 0.5], [13, 13, 0.3], [27, 27, 0.2]]);
+    const ripple = fbmField(S, S, 5104, [[18, 24, 0.6], [41, 55, 0.4]]);
+    const glint = randField(S * S, 5105);
+    textures.oil = bakeSurface(S, S, (x, y, u, v, i, px) => {
+      const base = 0.035 + big[i] * 0.085;
+      let r = base, g = base * 0.95, b = base * 1.22;
+      const sh = sstep(0.50, 0.72, sheen[i]) * (0.35 + 0.65 * sstep(0.35, 0.75, ripple[i]));
+      const ph = swirl[i] * 9.0 + big[i] * 7.0 + ripple[i] * 3.0;
+      const rr = 0.5 + 0.5 * Math.sin(ph), rg = 0.5 + 0.5 * Math.sin(ph + 2.094), rb = 0.5 + 0.5 * Math.sin(ph + 4.188);
+      r += rr * sh * 0.30; g += rg * sh * 0.30; b += rb * sh * 0.34;
+      const gl = glint[i] > 0.994 ? (glint[i] - 0.994) * 120 : 0;
+      r += gl * 0.7; g += gl * 0.75; b += gl * 0.8;
+      px.r = r * 255; px.g = g * 255; px.b = b * 255;
+      px.h = 0.5 + (ripple[i] - 0.5) * 0.55 + (swirl[i] - 0.5) * 0.35;
+      px.rough = 0.06 + (0.5 - sh) * 0.06 + (ripple[i] - 0.5) * 0.05;
+    }, { normalStrength: 2.4 });
+  }
+
+  // ---- Steel: brushed plates, seams, bolts, rust, chipped hazard bands.
+  if (want('steel')) {
+    const brush = noiseField(S, S, 2, 96, 6101);
+    const brush2 = noiseField(S, S, 5, 160, 6102);
+    const big = fbmField(S, S, 6103, [[4, 4, 0.5], [9, 9, 0.3], [19, 19, 0.2]]);
+    const rustF = fbmField(S, S, 6104, [[6, 6, 0.5], [14, 14, 0.3], [31, 31, 0.2]]);
+    const wearF = fbmField(S, S, 6105, [[10, 10, 0.5], [23, 23, 0.3], [47, 47, 0.2]]);
+    const scratchF = noiseField(S, S, 4, 110, 6106);
+    textures.steel = bakeSurface(S, S, (x, y, u, v, i, px) => {
+      const lx = x % 128, ly = y % 128;
+      const seam = lx < 2 || ly < 2;
+      const seamHi = (lx >= 2 && lx < 4) || (ly >= 2 && ly < 4);
+      const edge = Math.min(lx < 64 ? lx : 128 - lx, ly < 64 ? ly : 128 - ly);
+      let g = 0.34 + (brush[i] - 0.5) * 0.20 + (brush2[i] - 0.5) * 0.14 + (big[i] - 0.5) * 0.10;
+      let r = g * 0.90, gg = g * 0.97, b = g * 1.10;
+      let hh = 0.5 + (brush[i] - 0.5) * 0.25 + (brush2[i] - 0.5) * 0.18 + (big[i] - 0.5) * 0.12;
+      let ro = 0.31 + (brush[i] - 0.5) * 0.14;
+      // rust creeping from seams and edges
+      const rust = clamp01(sstep(0.60, 0.80, rustF[i]) * (0.3 + 0.7 * clamp01(1 - edge / 26) + 0.35 * sstep(0.7, 0.95, v))) * (seam ? 0 : 1);
+      if (rust > 0) {
+        r = mixNum(r, 0.46, rust * 0.8); gg = mixNum(gg, 0.27, rust * 0.8); b = mixNum(b, 0.13, rust * 0.8);
+        ro += rust * 0.5; hh -= rust * 0.12;
       }
-      ctx.stroke();
-    }
-    ctx.fillStyle = 'rgba(255,255,255,0.035)';
-    for (let i = 0; i < 5; i++) ctx.fillRect(0, rand() * h, w, 2 + rand() * 6);
-  });
-
-  textures.water = mk((ctx, w, h) => {
-    const rand = mulberry32(23);
-    const g = ctx.createLinearGradient(0, 0, 0, h);
-    g.addColorStop(0, '#0a4354');
-    g.addColorStop(0.5, '#0d5a6c');
-    g.addColorStop(1, '#083847');
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, w, h);
-    for (let i = 0; i < 30; i++) {
-      const y = rand() * h;
-      const amp = 3 + rand() * 7;
-      ctx.strokeStyle = i % 3 === 0 ? 'rgba(160,245,255,0.5)' : 'rgba(42,175,200,0.45)';
-      ctx.lineWidth = 1 + rand() * 2.2;
-      ctx.beginPath();
-      for (let x = -10; x <= w + 10; x += 8) {
-        const yy = y + Math.sin((x / w) * Math.PI * (2 + i % 3) + i) * amp;
-        if (x === -10) ctx.moveTo(x, yy);
-        else ctx.lineTo(x, yy);
+      // painted hazard bands along both edges, chipped down to bare metal
+      const inBand = v < 0.14 || v > 0.86;
+      let paint = 0;
+      if (inBand) {
+        const bandD = v < 0.14 ? v / 0.14 : (1 - v) / 0.14;
+        if (((x + y) % 72) < 36 && wearF[i] < 0.62 - 0.22 * bandD) {
+          paint = 1;
+          const grime = 0.72 + 0.28 * brush[i];
+          r = mixNum(r, 0.84 * grime, 0.92); gg = mixNum(gg, 0.63 * grime, 0.92); b = mixNum(b, 0.11 * grime, 0.92);
+          ro = mixNum(ro, 0.55, 1); hh += 0.1;
+        }
       }
-      ctx.stroke();
-    }
-    speckle(ctx, w, h, rand, 120, ['rgba(255,255,255,0.5)', 'rgba(120,240,255,0.5)'], 1, 3);
-  });
-
-  textures.mud = mk((ctx, w, h) => {
-    const rand = mulberry32(37);
-    ctx.fillStyle = '#4b3320';
-    ctx.fillRect(0, 0, w, h);
-    for (let i = 0; i < 38; i++) {
-      ctx.fillStyle = rand() > 0.5 ? 'rgba(32,20,12,0.5)' : 'rgba(122,84,48,0.4)';
-      ctx.beginPath();
-      ctx.ellipse(rand() * w, rand() * h, 10 + rand() * 42, 5 + rand() * 20, rand() * 3, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.strokeStyle = 'rgba(24,15,9,0.55)';
-    for (let i = 0; i < 9; i++) {
-      ctx.lineWidth = 2 + rand() * 4;
-      const x = rand() * w;
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.bezierCurveTo(x + (rand() - 0.5) * 40, h * 0.3, x + (rand() - 0.5) * 40, h * 0.7, x + (rand() - 0.5) * 30, h);
-      ctx.stroke();
-    }
-    speckle(ctx, w, h, rand, 700, ['rgba(150,110,70,0.4)', 'rgba(20,12,8,0.5)'], 1, 4);
-  });
-
-  textures.ice = mk((ctx, w, h) => {
-    const rand = mulberry32(41);
-    const g = ctx.createLinearGradient(0, 0, w, h);
-    g.addColorStop(0, '#a7d6e6');
-    g.addColorStop(0.45, '#d6f1fa');
-    g.addColorStop(1, '#88c3d8');
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, w, h);
-    for (let i = 0; i < 16; i++) {
-      ctx.fillStyle = i % 2 ? 'rgba(255,255,255,0.25)' : 'rgba(70,155,190,0.18)';
-      ctx.save();
-      ctx.translate(rand() * w, rand() * h);
-      ctx.rotate(-0.5 + rand());
-      ctx.fillRect(-60, -8, 120 + rand() * 100, 10 + rand() * 24);
-      ctx.restore();
-    }
-    ctx.strokeStyle = 'rgba(255,255,255,0.8)';
-    ctx.lineWidth = 1.2;
-    for (let i = 0; i < 22; i++) {
-      let x = rand() * w;
-      let y = rand() * h;
-      ctx.beginPath();
-      ctx.moveTo(x, y);
-      for (let k = 0; k < 4; k++) {
-        x += (rand() - 0.5) * 50;
-        y += (rand() - 0.5) * 50;
-        ctx.lineTo(x, y);
+      // scratched wear
+      const scr = sstep(0.88, 0.98, scratchF[i]);
+      if (scr > 0) { r += scr * 0.25; gg += scr * 0.25; b += scr * 0.27; hh -= scr * 0.1; ro += scr * 0.2; }
+      // bolts at the plate corners
+      const cx = lx < 64 ? 22 : 106, cy = ly < 64 ? 22 : 106;
+      const bdx = lx - cx, bdy = ly - cy, bd = Math.sqrt(bdx * bdx + bdy * bdy);
+      if (bd < 7) {
+        if (bd < 4.6) {
+          const hl = (bdx + bdy < 0 ? 0.20 : -0.10) * (1 - bd / 4.6);
+          r += 0.10 + hl; gg += 0.10 + hl; b += 0.11 + hl;
+          hh += 0.5 * (1 - bd / 4.6);
+        } else {
+          const ring = 1 - Math.abs(bd - 5.6) / 1.4;
+          r -= 0.22 * ring; gg -= 0.22 * ring; b -= 0.22 * ring;
+          hh -= 0.25 * ring;
+        }
       }
-      ctx.stroke();
-    }
-  });
+      // plate seams
+      if (seamHi) { r += 0.07; gg += 0.07; b += 0.08; hh += 0.15; }
+      if (seam) { r *= 0.42; gg *= 0.42; b *= 0.45; hh -= 0.7; ro += 0.2; }
+      px.r = r * 255; px.g = gg * 255; px.b = b * 255;
+      px.h = hh; px.rough = ro;
+    }, { normalStrength: 2.8 });
+  }
 
-  textures.oil = mk((ctx, w, h) => {
-    const rand = mulberry32(53);
-    ctx.fillStyle = '#0b0a11';
-    ctx.fillRect(0, 0, w, h);
-    for (let i = 0; i < 11; i++) {
-      const x = rand() * w;
-      const y = rand() * h;
-      const r = 35 + rand() * 70;
-      const g = ctx.createRadialGradient(x, y, 2, x, y, r);
-      g.addColorStop(0, i % 2 ? 'rgba(110,70,200,0.5)' : 'rgba(28,160,190,0.42)');
-      g.addColorStop(0.5, i % 2 ? 'rgba(190,55,150,0.22)' : 'rgba(70,80,220,0.2)');
-      g.addColorStop(1, 'rgba(0,0,0,0)');
-      ctx.fillStyle = g;
-      ctx.beginPath();
-      ctx.ellipse(x, y, r * 1.5, r * 0.7, rand() * 3, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    speckle(ctx, w, h, rand, 180, ['rgba(190,210,255,0.35)', 'rgba(255,120,220,0.25)'], 1, 3);
-  });
-
-  textures.steel = mk((ctx, w, h) => {
-    const rand = mulberry32(61);
-    ctx.fillStyle = '#3d444f';
-    ctx.fillRect(0, 0, w, h);
-    for (let y = 0; y < h; y += 32) {
-      ctx.fillStyle = 'rgba(0,0,0,0.3)';
-      ctx.fillRect(0, y, w, 2);
-      ctx.fillStyle = 'rgba(255,255,255,0.13)';
-      ctx.fillRect(0, y + 2, w, 1);
-    }
-    for (let x = 0; x < w; x += 64) {
-      ctx.fillStyle = 'rgba(0,0,0,0.28)';
-      ctx.fillRect(x, 0, 2, h);
-      for (let y = 8; y < h; y += 32) {
-        ctx.fillStyle = 'rgba(220,230,245,0.55)';
-        ctx.fillRect(x + 8, y, 3, 3);
-        ctx.fillRect(x + 52, y, 3, 3);
-      }
-    }
-    ctx.save();
-    ctx.globalAlpha = 0.85;
-    for (let x = -30; x < w + 30; x += 42) {
-      ctx.fillStyle = '#e8b526';
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x + 16, 0);
-      ctx.lineTo(x - 4, 14);
-      ctx.lineTo(x - 20, 14);
-      ctx.closePath();
-      ctx.fill();
-      ctx.fillStyle = '#e8b526';
-      ctx.beginPath();
-      ctx.moveTo(x, h - 14);
-      ctx.lineTo(x + 16, h - 14);
-      ctx.lineTo(x + 30, h);
-      ctx.lineTo(x + 14, h);
-      ctx.closePath();
-      ctx.fill();
-    }
-    ctx.restore();
-    speckle(ctx, w, h, rand, 300, ['rgba(255,255,255,0.12)', 'rgba(0,0,0,0.3)'], 1, 2.5);
-  });
-
-  textures.glass = mk((ctx, w, h) => {
-    const rand = mulberry32(71);
-    const g = ctx.createLinearGradient(0, 0, w, h);
-    g.addColorStop(0, '#0d3442');
-    g.addColorStop(0.5, '#1a5f75');
-    g.addColorStop(1, '#0c2d3a');
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, w, h);
-    ctx.strokeStyle = 'rgba(110,240,255,0.55)';
-    ctx.lineWidth = 2;
-    for (let x = 0; x <= w; x += 64) {
-      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
-    }
-    for (let y = 0; y <= h; y += 64) {
-      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
-    }
-    for (let i = 0; i < 8; i++) {
-      ctx.strokeStyle = `rgba(190,250,255,${0.2 + rand() * 0.3})`;
-      ctx.lineWidth = 3 + rand() * 6;
-      const x = rand() * w;
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x + 80 + rand() * 80, h);
-      ctx.stroke();
-    }
-    speckle(ctx, w, h, rand, 180, ['rgba(255,255,255,0.35)', 'rgba(80,230,255,0.3)'], 1, 3);
-  });
+  // ---- Glass: teal panels with glowing seams and reflected sky streaks.
+  if (want('glass')) {
+    const big = fbmField(S, S, 7101, [[4, 4, 0.5], [9, 9, 0.3], [19, 19, 0.2]]);
+    const streak = noiseField(S, S, 3, 40, 7102);
+    const streak2 = noiseField(S, S, 40, 3, 7103);
+    const dust = randField(S * S, 7104);
+    const ripple = fbmField(S, S, 7105, [[16, 16, 0.6], [36, 36, 0.4]]);
+    textures.glass = bakeSurface(S, S, (x, y, u, v, i, px) => {
+      const lx = x % 128, ly = y % 128;
+      const seam = lx < 2 || ly < 2;
+      const seamGlow = (lx >= 2 && lx < 4) || (ly >= 2 && ly < 4);
+      const t = clamp01(big[i] * 0.7 + ripple[i] * 0.4 - 0.05);
+      let r = mixNum(0.04, 0.11, t), g = mixNum(0.20, 0.44, t), b = mixNum(0.26, 0.54, t);
+      const st = sstep(0.60, 0.82, streak[i]) * 0.22 + sstep(0.72, 0.95, streak2[i]) * 0.08;
+      r += st * 0.55; g += st * 0.85; b += st * 0.95;
+      if (dust[i] > 0.996) { r += 0.2; g += 0.25; b += 0.25; }
+      if (seamGlow) { r = 0.22; g = 0.80; b = 0.95; }
+      if (seam) { r *= 0.35; g *= 0.35; b *= 0.4; }
+      px.r = r * 255; px.g = g * 255; px.b = b * 255;
+      px.h = 0.5 + (ripple[i] - 0.5) * 0.5 + (big[i] - 0.5) * 0.3 - (seam ? 0.6 : 0) + (seamGlow ? 0.2 : 0);
+      px.rough = 0.07 + (ripple[i] - 0.5) * 0.08 + (seam ? 0.3 : 0) - (seamGlow ? 0.04 : 0);
+    }, { normalStrength: 1.8 });
+  }
 
   return textures;
 }
 
-export function makeGroundTexture(kind, accent = '#ff7a2a', accent2 = '#ffd35a') {
-  const draw = (ctx, w, h) => {
-    const rand = mulberry32(kind.length * 113 + 7);
-    if (kind === 'urban') {
-      ctx.fillStyle = '#16121a';
-      ctx.fillRect(0, 0, w, h);
-      for (let i = 0; i < 60; i++) {
-        ctx.fillStyle = rand() > 0.5 ? 'rgba(42,32,44,0.5)' : 'rgba(8,7,12,0.6)';
-        ctx.fillRect(rand() * w, rand() * h, 20 + rand() * 90, 14 + rand() * 70);
+// ---------------------------------------------------------------------------
+// Ground surfaces (one 1024 tile per theme, repeated 16 times across the plane)
+// ---------------------------------------------------------------------------
+
+export function createGroundTextures(kind, accent = '#ff7a2a', accent2 = '#ffd35a') {
+  const A = 1024;
+
+  if (kind === 'urban') {
+    // Stained concrete pads with joints, aggregate grain and hairline cracks.
+    const big = fbmField(A, A, 8101, [[3, 3, 0.5], [7, 7, 0.3], [15, 15, 0.2]]);
+    const med = fbmField(A, A, 8102, [[20, 20, 0.6], [46, 46, 0.4]]);
+    const grit = noiseField(A, A, 220, 220, 8103);
+    const crackF = fbmField(A, A, 8104, [[5, 5, 0.5], [11, 11, 0.3], [23, 23, 0.2]]);
+    const stainF = fbmField(A, A, 8105, [[7, 7, 0.6], [15, 15, 0.4]]);
+    const grainPx = randField(A * A, 8106);
+    return bakeSurface(A, A, (x, y, u, v, i, px) => {
+      const lx = x % 512, ly = y % 512;
+      const joint = lx < 3 || ly < 3;
+      const jointHi = (lx >= 3 && lx < 6) || (ly >= 3 && ly < 6);
+      let g = 0.075 + big[i] * 0.075 + (med[i] - 0.5) * 0.05 + (grit[i] - 0.5) * 0.07 + (grainPx[i] - 0.5) * 0.035;
+      const crack = sstep(0.955, 0.998, ridge(crackF, i));
+      g *= 1 - 0.7 * crack;
+      const stain = sstep(0.62, 0.8, stainF[i]);
+      g *= 1 - 0.35 * stain;
+      if (joint) g *= 0.35;
+      if (jointHi) g += 0.05;
+      const warm = (big[i] - 0.5) * 0.03;
+      px.r = (g + warm) * 255; px.g = g * 250; px.b = (g - warm) * 270;
+      px.h = 0.5 + (grit[i] - 0.5) * 0.4 + (grainPx[i] - 0.5) * 0.25 - crack * 0.8 - (joint ? 0.6 : 0) + (jointHi ? 0.15 : 0) + stain * 0.06;
+      px.rough = 0.86 - stain * 0.25 + crack * 0.07;
+    }, { normalStrength: 2.6 });
+  }
+
+  if (kind === 'canyon') {
+    // Wavy sandstone strata, erosion crevices and loose pebbles.
+    const big = fbmField(A, A, 8201, [[3, 4, 0.5], [7, 9, 0.3], [15, 19, 0.2]]);
+    const strata = fbmField(A, A, 8202, [[2, 3, 0.6], [5, 7, 0.4]]);
+    const grain = noiseField(A, A, 90, 90, 8203);
+    const fine = fbmField(A, A, 8204, [[24, 24, 0.6], [56, 56, 0.4]]);
+    const crev = fbmField(A, A, 8205, [[5, 5, 0.5], [11, 11, 0.3], [23, 23, 0.2]]);
+    const peb = noiseField(A, A, 190, 190, 8206);
+    const grainPx = randField(A * A, 8207);
+    return bakeSurface(A, A, (x, y, u, v, i, px) => {
+      const phase = v * 14 + (strata[i] - 0.5) * 1.6 + (big[i] - 0.5) * 0.5;
+      const band = 0.5 + 0.5 * Math.sin(phase * Math.PI * 2);
+      const band2 = 0.5 + 0.5 * Math.sin(phase * Math.PI * 6.0 + 1.3);
+      const t = clamp01(band * 0.55 + band2 * 0.2 + (fine[i] - 0.5) * 0.4 + 0.08);
+      let r = mixNum(0.20, 0.50, t), g = mixNum(0.105, 0.27, t), b = mixNum(0.07, 0.145, t);
+      const cr = sstep(0.93, 0.997, ridge(crev, i));
+      r *= 1 - 0.72 * cr; g *= 1 - 0.72 * cr; b *= 1 - 0.72 * cr;
+      if (peb[i] > 0.86) { const p = (peb[i] - 0.86) * 3.2; r += p * 0.32; g += p * 0.24; b += p * 0.16; }
+      const gr = (grain[i] - 0.5) * 0.07 + (grainPx[i] - 0.5) * 0.04;
+      px.r = (r + gr) * 255; px.g = (g + gr * 0.8) * 255; px.b = (b + gr * 0.6) * 255;
+      px.h = 0.5 + (band - 0.5) * 0.35 + (fine[i] - 0.5) * 0.45 + (grain[i] - 0.5) * 0.2 + (peb[i] - 0.5) * 0.3 - cr * 0.8;
+      px.rough = 0.96 - cr * 0.05;
+    }, { normalStrength: 3.4 });
+  }
+
+  if (kind === 'ocean') {
+    // Choppy open water with wind-blown foam streaks.
+    const big = fbmField(A, A, 8301, [[4, 6, 0.5], [9, 13, 0.3], [19, 27, 0.2]]);
+    const ripple = fbmField(A, A, 8302, [[34, 34, 0.5], [70, 70, 0.3], [140, 140, 0.2]]);
+    const foamF = fbmField(A, A, 8303, [[7, 9, 0.55], [17, 21, 0.45]]);
+    const glint = randField(A * A, 8304);
+    return bakeSurface(A, A, (x, y, u, v, i, px) => {
+      const crest = sstep(0.58, 0.8, big[i]);
+      const foam = sstep(0.72, 0.88, foamF[i]) * 0.55;
+      const g0 = 0.08 + big[i] * 0.20 + (ripple[i] - 0.5) * 0.14;
+      let r = g0 * 0.10 + crest * 0.03 + foam * 0.30;
+      let g = g0 * 0.68 + crest * 0.10 + foam * 0.34;
+      let b = g0 * 1.02 + crest * 0.15 + foam * 0.36;
+      const sp = glint[i] > 0.994 ? (glint[i] - 0.994) * 110 : 0;
+      r += sp * 0.6; g += sp * 0.65; b += sp * 0.7;
+      px.r = r * 255; px.g = g * 255; px.b = b * 255;
+      px.h = 0.5 + (big[i] - 0.5) * 0.8 + (ripple[i] - 0.5) * 0.6;
+      px.rough = 0.09 + crest * 0.14 + foam * 0.38;
+    }, { normalStrength: 4.6 });
+  }
+
+  if (kind === 'lava') {
+    // Cooled basalt plates split by glowing fissures (the map doubles as emissiveMap).
+    const big = fbmField(A, A, 8401, [[4, 4, 0.5], [9, 9, 0.3], [19, 19, 0.2]]);
+    const crackF = fbmField(A, A, 8402, [[3, 3, 0.5], [7, 7, 0.3], [15, 15, 0.2]]);
+    const veinF = fbmField(A, A, 8403, [[10, 10, 0.5], [22, 22, 0.3], [47, 47, 0.2]]);
+    const ash = noiseField(A, A, 160, 160, 8404);
+    const ember = randField(A * A, 8405);
+    return bakeSurface(A, A, (x, y, u, v, i, px) => {
+      const plate = big[i];
+      const g = 0.045 + plate * 0.075 + (ash[i] - 0.5) * 0.045 + (ember[i] - 0.5) * 0.025;
+      const c1 = sstep(0.915, 0.992, ridge(crackF, i));
+      const c2 = sstep(0.945, 0.998, ridge(veinF, i)) * 0.8;
+      const crack = Math.max(c1, c2);
+      const hot = clamp01(crack * (0.75 + 0.5 * (veinF[i] - 0.5) + 0.3 * (plate - 0.5)));
+      let r = g * 1.05, gg = g * 0.95, b = g * 0.92;
+      if (ember[i] > 0.997) { r += 0.6; gg += 0.28; b += 0.06; }
+      r = mixNum(r, 1.0, hot); gg = mixNum(gg, 0.62 + 0.3 * hot, hot); b = mixNum(b, 0.10 + 0.35 * hot * hot, hot);
+      const halo = sstep(0.80, 0.95, ridge(crackF, i)) * (1 - hot) * 0.5;
+      r += halo * 0.65; gg += halo * 0.22; b += halo * 0.03;
+      px.r = r * 255; px.g = gg * 255; px.b = b * 255;
+      px.h = 0.5 + (plate - 0.5) * 0.5 + (ash[i] - 0.5) * 0.3 - crack * 0.9;
+      px.rough = 0.88 - hot * 0.4 + (plate - 0.5) * 0.1;
+    }, { normalStrength: 3.0 });
+  }
+
+  if (kind === 'ice') {
+    // Frozen lake: deep blue ice, bright fracture lines and wind-blown snow.
+    const big = fbmField(A, A, 8501, [[3, 3, 0.5], [7, 7, 0.3], [15, 15, 0.2]]);
+    const depth = fbmField(A, A, 8502, [[4, 4, 0.6], [9, 9, 0.4]]);
+    const crackF = fbmField(A, A, 8503, [[4, 4, 0.5], [9, 9, 0.3], [19, 19, 0.2]]);
+    const fineCrack = fbmField(A, A, 8504, [[13, 13, 0.55], [27, 27, 0.45]]);
+    const drift = noiseField(A, A, 4, 26, 8505);
+    const snowF = fbmField(A, A, 8601, [[6, 6, 0.5], [13, 13, 0.3], [29, 29, 0.2]]);
+    return bakeSurface(A, A, (x, y, u, v, i, px) => {
+      const t = clamp01(depth[i] * 0.7 + big[i] * 0.4 - 0.05);
+      let r = mixNum(0.08, 0.22, t), g = mixNum(0.22, 0.44, t), b = mixNum(0.32, 0.55, t);
+      const driftH = sstep(0.58, 0.8, drift[i]);
+      const snow = clamp01(sstep(0.55, 0.8, snowF[i]) * 0.85 + driftH * 0.35);
+      r = mixNum(r, 0.80, snow); g = mixNum(g, 0.90, snow); b = mixNum(b, 0.95, snow);
+      const c1 = sstep(0.93, 0.997, ridge(crackF, i));
+      const c2 = sstep(0.955, 0.998, ridge(fineCrack, i)) * 0.8;
+      const cr = Math.max(c1, c2);
+      r = mixNum(r, 0.88, cr * 0.85); g = mixNum(g, 0.96, cr * 0.85); b = mixNum(b, 1.0, cr * 0.9);
+      px.r = r * 255; px.g = g * 255; px.b = b * 255;
+      px.h = 0.5 + (snow - 0.3) * 0.3 + (drift[i] - 0.5) * 0.25 - cr * 0.8 + (big[i] - 0.5) * 0.2;
+      px.rough = 0.07 + snow * 0.55 + cr * 0.14 + (big[i] - 0.5) * 0.06;
+    }, { normalStrength: 3.2 });
+  }
+
+  // ---- orbital: dark deck plates with an accent light grid (map doubles as emissiveMap).
+  const acc = hexRgb(accent), acc2 = hexRgb(accent2);
+  const big = fbmField(A, A, 8701, [[4, 4, 0.5], [9, 9, 0.3], [19, 19, 0.2]]);
+  const brush = noiseField(A, A, 3, 60, 8702);
+  const dust = fbmField(A, A, 8703, [[14, 14, 0.5], [33, 33, 0.3], [71, 71, 0.2]]);
+  const grainPx = randField(A * A, 8704);
+  return bakeSurface(A, A, (x, y, u, v, i, px) => {
+    const lx = x % 128, ly = y % 128;
+    const seam = lx < 2 || ly < 2;
+    const seamGlow = (lx >= 2 && lx < 4) || (ly >= 2 && ly < 4);
+    const major = x % 512 < 3 || y % 512 < 3;
+    const majorGlow = (x % 512 >= 3 && x % 512 < 6) || (y % 512 >= 3 && y % 512 < 6);
+    const g = 0.028 + big[i] * 0.035 + (brush[i] - 0.5) * 0.03 + (grainPx[i] - 0.5) * 0.012;
+    let r = g, gg = g, b = g * 1.25;
+    const du = sstep(0.6, 0.85, dust[i]) * 0.03;
+    r += du; gg += du; b += du * 1.1;
+    const glow = seamGlow ? 0.8 : majorGlow ? 1.0 : 0;
+    if (glow) {
+      const c = majorGlow ? acc2 : acc;
+      r = mixNum(r, c[0] * 0.85, glow); gg = mixNum(gg, c[1] * 0.85, glow); b = mixNum(b, c[2] * 0.85, glow);
+    }
+    if (seam || major) { r *= 0.4; gg *= 0.4; b *= 0.45; }
+    px.r = r * 255; px.g = gg * 255; px.b = b * 255;
+    px.h = 0.5 + (brush[i] - 0.5) * 0.3 + (big[i] - 0.5) * 0.2 - (seam || major ? 0.7 : 0) + (glow ? 0.15 : 0);
+    px.rough = 0.46 + (brush[i] - 0.5) * 0.18 + dust[i] * 0.10 - glow * 0.16 + ((seam || major) ? 0.22 : 0);
+  }, { normalStrength: 2.2 });
+}
+
+// ---------------------------------------------------------------------------
+// Barrier wall: riveted steel plates, rust, grime drips and chipped chevrons
+// ---------------------------------------------------------------------------
+
+export function createBarrierTextures(accent = '#ff7a2a') {
+  const W = 1024, H = 160;
+  const big = fbmField(W, H, 9101, [[3, 2, 0.5], [8, 3, 0.3], [19, 4, 0.2]]);
+  const grime = noiseField(W, H, 44, 3, 9102);
+  const rustF = fbmField(W, H, 9103, [[6, 3, 0.5], [15, 5, 0.3], [34, 6, 0.2]]);
+  const brush = noiseField(W, H, 6, 10, 9104);
+  const scratchF = noiseField(W, H, 5, 28, 9105);
+  return bakeSurface(W, H, (x, y, u, v, i, px) => {
+    const lx = x % 128;
+    const seam = lx < 3 || y < 3 || y > H - 4;
+    const seamHi = lx >= 3 && lx < 6;
+    let g = 0.085 + (v < 0.5 ? (0.5 - v) * 0.05 : -(v - 0.5) * 0.04) + (big[i] - 0.5) * 0.05 + (brush[i] - 0.5) * 0.05;
+    const drip = sstep(0.52, 0.8, grime[i]) * (0.55 + 0.45 * (1 - v));
+    g *= 1 - 0.35 * drip;
+    let r = g * 0.95, gg = g * 0.98, b = g * 1.1;
+    const edgeRust = clamp01((v - 0.55) / 0.45) * 0.8 + clamp01(1 - Math.min(lx < 64 ? lx : 128 - lx, 40) / 40) * 0.35;
+    const rust = clamp01(sstep(0.58, 0.82, rustF[i]) * (0.35 + edgeRust));
+    if (rust > 0) {
+      r = mixNum(r, 0.40, rust * 0.8); gg = mixNum(gg, 0.23, rust * 0.8); b = mixNum(b, 0.11, rust * 0.8);
+    }
+    const scr = sstep(0.90, 0.985, scratchF[i]) * 0.5;
+    r += scr * 0.25; gg += scr * 0.25; b += scr * 0.27;
+    let hh = 0.5 + (brush[i] - 0.5) * 0.25 + (big[i] - 0.5) * 0.2 + scr * 0.05;
+    let ro = 0.42 + rust * 0.45 + drip * 0.2 + scr * 0.2 + (brush[i] - 0.5) * 0.12;
+    // bolts beside each seam
+    const bdx = lx < 64 ? lx - 14 : lx - 114;
+    const bdy = Math.abs(y - 24) < Math.abs(y - (H - 24)) ? y - 24 : y - (H - 24);
+    const bd = Math.sqrt(bdx * bdx + bdy * bdy);
+    if (bd < 6.5) {
+      if (bd < 4.2) {
+        const hl = (bdx + bdy < 0 ? 0.2 : -0.1) * (1 - bd / 4.2);
+        r += 0.10 + hl; gg += 0.10 + hl; b += 0.11 + hl;
+        hh += 0.45 * (1 - bd / 4.2);
+      } else {
+        const ring = 1 - Math.abs(bd - 5.3) / 1.2;
+        r -= 0.12 * ring; gg -= 0.12 * ring; b -= 0.12 * ring;
+        hh -= 0.2 * ring;
       }
-      ctx.strokeStyle = 'rgba(3,3,6,0.65)';
-      ctx.lineWidth = 2;
-      for (let i = 0; i < 16; i++) {
-        let x = rand() * w, y = rand() * h;
-        ctx.beginPath(); ctx.moveTo(x, y);
-        for (let k = 0; k < 4; k++) { x += (rand() - 0.5) * 70; y += (rand() - 0.5) * 70; ctx.lineTo(x, y); }
-        ctx.stroke();
-      }
-      speckle(ctx, w, h, rand, 900, ['rgba(255,255,255,0.04)', 'rgba(0,0,0,0.35)', 'rgba(255,130,60,0.07)'], 1, 3);
-    } else if (kind === 'canyon') {
-      ctx.fillStyle = '#3a2018';
-      ctx.fillRect(0, 0, w, h);
-      for (let i = 0; i < 55; i++) {
-        ctx.fillStyle = rand() > 0.5 ? 'rgba(108,55,32,0.5)' : 'rgba(23,13,11,0.5)';
-        ctx.beginPath();
-        ctx.ellipse(rand() * w, rand() * h, 25 + rand() * 80, 10 + rand() * 32, rand() * 3, 0, Math.PI * 6.3);
-        ctx.fill();
-      }
-      ctx.strokeStyle = 'rgba(15,9,8,0.65)';
-      ctx.lineWidth = 2;
-      for (let i = 0; i < 14; i++) {
-        let x = rand() * w, y = rand() * h;
-        ctx.beginPath(); ctx.moveTo(x, y);
-        for (let k = 0; k < 5; k++) { x += (rand() - 0.5) * 80; y += 15 + rand() * 30; ctx.lineTo(x, y); }
-        ctx.stroke();
-      }
-      speckle(ctx, w, h, rand, 600, ['rgba(220,130,70,0.18)', 'rgba(0,0,0,0.35)'], 1, 4);
-    } else if (kind === 'ocean') {
-      const g = ctx.createLinearGradient(0, 0, w, h);
-      g.addColorStop(0, '#052a35');
-      g.addColorStop(0.5, '#083d4c');
-      g.addColorStop(1, '#05242f');
-      ctx.fillStyle = g;
-      ctx.fillRect(0, 0, w, h);
-      for (let i = 0; i < 54; i++) {
-        const y = rand() * h;
-        ctx.strokeStyle = i % 4 === 0 ? 'rgba(120,240,255,0.32)' : 'rgba(30,130,155,0.34)';
-        ctx.lineWidth = 1 + rand() * 2.5;
-        ctx.beginPath();
-        for (let x = -10; x <= w + 10; x += 10) {
-          const yy = y + Math.sin((x / w) * Math.PI * (2 + i % 4) + i * 1.7) * (4 + rand() * 5);
-          if (x === -10) ctx.moveTo(x, yy); else ctx.lineTo(x, yy);
+    }
+    if (seamHi) { r += 0.07; gg += 0.07; b += 0.08; hh += 0.15; }
+    if (seam) { r *= 0.42; gg *= 0.42; b *= 0.45; hh -= 0.6; ro += 0.1; }
+    px.r = r * 255; px.g = gg * 255; px.b = b * 255;
+    px.h = hh; px.rough = ro;
+  }, {
+    normalStrength: 2.4,
+    after: (ctx, w, h) => {
+      const rand = mulberry32(9107);
+      // accent chevrons, then chipped back to dark steel
+      ctx.fillStyle = accent;
+      for (let x = 0; x < w; x += 128) {
+        for (let k = 0; k < 3; k++) {
+          const x0 = x + 62 + k * 19;
+          ctx.beginPath();
+          ctx.moveTo(x0, 26); ctx.lineTo(x0 + 13, 26); ctx.lineTo(x0 - 7, h - 26); ctx.lineTo(x0 - 20, h - 26);
+          ctx.closePath();
+          ctx.fill();
         }
-        ctx.stroke();
       }
-    } else if (kind === 'lava') {
-      ctx.fillStyle = '#09080a';
-      ctx.fillRect(0, 0, w, h);
-      for (let i = 0; i < 36; i++) {
-        ctx.fillStyle = rand() > 0.5 ? 'rgba(28,22,22,0.8)' : 'rgba(15,12,13,0.8)';
+      for (let i = 0; i < 420; i++) {
+        const panel = Math.floor(rand() * 8) * 128;
+        const x = panel + 34 + rand() * 80;
+        const y = 24 + rand() * (h - 48);
+        ctx.globalAlpha = 0.4 + rand() * 0.5;
+        ctx.fillStyle = rand() < 0.55 ? '#262b35' : '#3a2a1e';
         ctx.beginPath();
-        ctx.ellipse(rand() * w, rand() * h, 18 + rand() * 55, 12 + rand() * 35, rand() * 3, 0, Math.PI * 2);
+        ctx.ellipse(x, y, 0.8 + rand() * 2.6, 0.8 + rand() * 2.2, rand() * 3, 0, Math.PI * 2);
         ctx.fill();
-      }
-      for (let i = 0; i < 18; i++) {
-        let x = rand() * w, y = rand() * h;
-        ctx.strokeStyle = i % 3 === 0 ? '#ffd36a' : '#ff5a1f';
-        ctx.lineWidth = 2 + rand() * 4;
-        ctx.shadowColor = '#ff5a1f';
-        ctx.shadowBlur = 12;
-        ctx.beginPath(); ctx.moveTo(x, y);
-        for (let k = 0; k < 7; k++) {
-          x += (rand() - 0.5) * 85;
-          y += (rand() - 0.5) * 85;
-          ctx.lineTo(x, y);
-        }
-        ctx.stroke();
-        ctx.shadowBlur = 0;
-      }
-    } else if (kind === 'ice') {
-      const g = ctx.createLinearGradient(0, 0, w, h);
-      g.addColorStop(0, '#18394d');
-      g.addColorStop(0.5, '#2a5f79');
-      g.addColorStop(1, '#132e42');
-      ctx.fillStyle = g;
-      ctx.fillRect(0, 0, w, h);
-      for (let i = 0; i < 26; i++) {
-        ctx.fillStyle = i % 2 ? 'rgba(195,240,255,0.14)' : 'rgba(10,25,40,0.28)';
-        ctx.save();
-        ctx.translate(rand() * w, rand() * h);
-        ctx.rotate(rand() * Math.PI);
-        ctx.fillRect(-90, -18, 140 + rand() * 140, 16 + rand() * 50);
-        ctx.restore();
-      }
-      ctx.strokeStyle = 'rgba(215,248,255,0.45)';
-      ctx.lineWidth = 1.5;
-      for (let i = 0; i < 20; i++) {
-        let x = rand() * w, y = rand() * h;
-        ctx.beginPath(); ctx.moveTo(x, y);
-        for (let k = 0; k < 4; k++) { x += (rand() - 0.5) * 90; y += (rand() - 0.5) * 90; ctx.lineTo(x, y); }
-        ctx.stroke();
-      }
-    } else {
-      // orbital grid
-      ctx.fillStyle = '#070810';
-      ctx.fillRect(0, 0, w, h);
-      ctx.strokeStyle = accent;
-      ctx.globalAlpha = 0.43;
-      ctx.lineWidth = 2;
-      for (let x = 0; x <= w; x += 64) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
-      for (let y = 0; y <= h; y += 64) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
-      ctx.globalAlpha = 0.75;
-      ctx.strokeStyle = accent2;
-      ctx.lineWidth = 4;
-      for (let i = 0; i <= w; i += 256) {
-        ctx.beginPath(); ctx.moveTo(0, i); ctx.lineTo(w, i); ctx.stroke();
-        ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, h); ctx.stroke();
       }
       ctx.globalAlpha = 1;
-    }
-  };
-  return makeCanvasTexture(512, 512, draw, { repeat: [16, 16] });
+    },
+  });
 }
 
-export function makeBarrierTexture(accent = '#ff7a2a') {
-  return makeCanvasTexture(512, 72, (ctx, w, h) => {
-    const rand = mulberry32(89);
-    const g = ctx.createLinearGradient(0, 0, 0, h);
-    g.addColorStop(0, '#1a1d26');
-    g.addColorStop(1, '#0b0d12');
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, w, h);
-    ctx.fillStyle = 'rgba(255,255,255,0.08)';
-    ctx.fillRect(0, 4, w, 3);
-    ctx.fillStyle = 'rgba(0,0,0,0.45)';
-    ctx.fillRect(0, h - 12, w, 12);
-    for (let x = 0; x < w; x += 128) {
-      ctx.fillStyle = 'rgba(0,0,0,0.5)';
-      ctx.fillRect(x, 8, 4, h - 12);
-      ctx.fillStyle = 'rgba(255,255,255,0.1)';
-      ctx.fillRect(x + 4, 8, 2, h - 12);
-      // hazard accent chevrons
-      ctx.save();
-      ctx.globalAlpha = 0.9;
-      ctx.fillStyle = accent;
-      for (let k = 0; k < 3; k++) {
-        ctx.beginPath();
-        ctx.moveTo(x + 62 + k * 16, 12);
-        ctx.lineTo(x + 74 + k * 16, 12);
-        ctx.lineTo(x + 56 + k * 16, h - 16);
-        ctx.lineTo(x + 44 + k * 16, h - 16);
-        ctx.closePath();
-        ctx.fill();
-      }
-      ctx.restore();
-      ctx.fillStyle = '#d7dbe4';
-      ctx.beginPath(); ctx.arc(x + 14, 20, 2.5, 0, Math.PI * 2); ctx.fill();
-      ctx.beginPath(); ctx.arc(x + 14, h - 20, 2.5, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = 'rgba(180,190,210,0.2)';
-      ctx.fillRect(x + 96, 16, 20, 5);
-      ctx.fillRect(x + 96, h - 24, 20, 5);
-    }
-    speckle(ctx, w, h, rand, 180, ['rgba(255,255,255,0.07)', 'rgba(0,0,0,0.25)'], 1, 3);
-  }, { repeat: [1, 1] });
-}
+// ---------------------------------------------------------------------------
+// Start/finish checker, building windows, lane paint, shipping containers
+// ---------------------------------------------------------------------------
 
 export function makeCheckerTexture(cols = 12, rows = 2) {
-  return makeCanvasTexture(cols * 16, rows * 16, (ctx, w, h) => {
-    const cw = w / cols;
-    const ch = h / rows;
+  const tile = 48;
+  return makeCanvasTexture(cols * tile, rows * tile, (ctx, w, h) => {
+    const rand = mulberry32(5101);
     for (let y = 0; y < rows; y++) {
       for (let x = 0; x < cols; x++) {
-        ctx.fillStyle = (x + y) % 2 ? '#101116' : '#f4f1e8';
-        ctx.fillRect(x * cw, y * ch, cw, ch);
+        const dark = (x + y) % 2;
+        ctx.fillStyle = dark ? '#121318' : '#e9e5d8';
+        ctx.fillRect(x * tile, y * tile, tile, tile);
+        // rubber marks and grime on each tile
+        ctx.fillStyle = dark ? 'rgba(255,255,255,0.05)' : 'rgba(60,56,50,0.10)';
+        ctx.fillRect(x * tile + rand() * 20, y * tile + rand() * 20, tile * 0.6, tile * 0.4);
       }
     }
+    ctx.fillStyle = 'rgba(20,18,22,0.18)';
+    for (let i = 0; i < 40; i++) ctx.fillRect(rand() * w, rand() * h, 10 + rand() * 40, 1 + rand() * 3);
+    speckle(ctx, w, h, rand, 500, ['rgba(0,0,0,0.25)', 'rgba(255,255,255,0.12)', 'rgba(80,70,60,0.25)'], 1, 3);
   }, { clampS: true, clampT: true });
 }
 
-export function makeWindowTexture(accent = '#ffb36b', variant = 0) {
+// Returns { map, emissiveMap }: dark facade with lit/unlit windows, and a glow-only
+// copy of the lit windows so the emissive output is independent from the albedo.
+export function createWindowTextures(variant = 0) {
+  const W = 384, H = 768;
   const palette = variant === 0
     ? ['#ffd28a', '#ffb36b', '#ff7a4a', '#ffe8bf']
     : ['#9be8ff', '#63c7ff', '#ff7bd0', '#d7f4ff'];
-  return makeCanvasTexture(128, 256, (ctx, w, h) => {
-    const rand = mulberry32(101 + variant * 17);
-    ctx.fillStyle = variant === 0 ? '#14121c' : '#0b1220';
+  const mapC = document.createElement('canvas'); mapC.width = W; mapC.height = H;
+  const glowC = document.createElement('canvas'); glowC.width = W; glowC.height = H;
+  const m = mapC.getContext('2d');
+  const gl = glowC.getContext('2d');
+  const rand = mulberry32(101 + variant * 17);
+  // facade: dark concrete with floor ledges
+  const base = m.createLinearGradient(0, 0, 0, H);
+  base.addColorStop(0, variant === 0 ? '#15131d' : '#0c1322');
+  base.addColorStop(1, variant === 0 ? '#0d0c13' : '#070c17');
+  m.fillStyle = base; m.fillRect(0, 0, W, H);
+  gl.fillStyle = '#000'; gl.fillRect(0, 0, W, H);
+  for (let i = 0; i < 260; i++) {
+    m.fillStyle = rand() > 0.5 ? 'rgba(255,255,255,0.025)' : 'rgba(0,0,0,0.10)';
+    m.fillRect(rand() * W, rand() * H, 8 + rand() * 50, 6 + rand() * 34);
+  }
+  const cols = 4, rows = 8;
+  const cw = W / cols, ch = H / rows;
+  for (let r = 0; r < rows; r++) {
+    const ly = r * ch;
+    m.fillStyle = 'rgba(0,0,0,0.42)'; m.fillRect(0, ly, W, 5);
+    m.fillStyle = 'rgba(255,255,255,0.07)'; m.fillRect(0, ly + 5, W, 2);
+    for (let c = 0; c < cols; c++) {
+      // pilaster shading at the column edges
+      m.fillStyle = 'rgba(0,0,0,0.30)'; m.fillRect(c * cw, ly, 3, ch);
+      m.fillStyle = 'rgba(255,255,255,0.04)'; m.fillRect(c * cw + cw - 2, ly, 2, ch);
+      const x = c * cw + 20, y = ly + 12, ww = cw - 40, wh = ch - 30;
+      const lit = rand() < 0.58;
+      m.fillStyle = '#04050a'; m.fillRect(x - 4, y - 4, ww + 8, wh + 8);
+      m.fillStyle = 'rgba(255,255,255,0.10)'; m.fillRect(x - 4, y + wh + 4, ww + 8, 3);
+      if (lit) {
+        const col = palette[Math.floor(rand() * palette.length)];
+        const bright = 0.5 + rand() * 0.5;
+        const lg = m.createLinearGradient(x, y, x, y + wh);
+        lg.addColorStop(0, col); lg.addColorStop(1, shadeHex(col, 0.45));
+        m.globalAlpha = Math.min(1, bright + 0.15); m.fillStyle = lg; m.fillRect(x, y, ww, wh); m.globalAlpha = 1;
+        // blinds across the top part
+        if (rand() < 0.6) {
+          const bh = wh * (0.18 + rand() * 0.4);
+          m.fillStyle = 'rgba(0,0,0,0.30)';
+          for (let s = 0; s < bh; s += 5) m.fillRect(x, y + s, ww, 2);
+          m.fillStyle = 'rgba(0,0,0,0.22)'; m.fillRect(x, y, ww, bh);
+        }
+        // interior silhouettes
+        if (rand() < 0.5) {
+          m.fillStyle = 'rgba(0,0,0,0.35)';
+          const sw = ww * (0.2 + rand() * 0.3);
+          m.fillRect(x + rand() * (ww - sw), y + wh * 0.55, sw, wh * 0.45);
+        }
+        const gg = gl.createLinearGradient(x, y, x, y + wh);
+        gg.addColorStop(0, col); gg.addColorStop(1, shadeHex(col, 0.5));
+        gl.globalAlpha = 0.35 + bright * 0.55; gl.fillStyle = gg; gl.fillRect(x, y, ww, wh); gl.globalAlpha = 1;
+        if (rand() < 0.45) { gl.fillStyle = '#000'; gl.fillRect(x + ww * 0.48, y, 4, wh); }
+      } else {
+        const dg = m.createLinearGradient(x, y, x + ww, y + wh);
+        dg.addColorStop(0, '#0c1420'); dg.addColorStop(0.5, '#0a1019'); dg.addColorStop(1, '#060a10');
+        m.fillStyle = dg; m.fillRect(x, y, ww, wh);
+        m.save(); m.beginPath(); m.rect(x, y, ww, wh); m.clip();
+        m.fillStyle = 'rgba(150,190,230,0.08)';
+        m.beginPath(); m.moveTo(x, y + wh * 0.5); m.lineTo(x + ww, y); m.lineTo(x + ww, y + wh * 0.3); m.lineTo(x, y + wh * 0.95); m.closePath(); m.fill();
+        m.restore();
+      }
+      // mullions
+      m.fillStyle = 'rgba(4,6,10,0.85)'; m.fillRect(x + ww * 0.5 - 2, y, 4, wh); m.fillRect(x, y + wh * 0.42, ww, 3);
+      // grime streak under the sill
+      if (rand() < 0.5) { m.fillStyle = 'rgba(0,0,0,0.22)'; m.fillRect(x + rand() * ww * 0.6, y + wh + 8, 4 + rand() * 10, 8 + rand() * 22); }
+      // AC unit
+      if (rand() < 0.3) { m.fillStyle = '#1c2030'; m.fillRect(x + ww - 18, y + wh + 8, 16, 9); m.fillStyle = 'rgba(0,0,0,0.5)'; m.fillRect(x + ww - 15, y + wh + 10, 10, 5); }
+    }
+  }
+  // weather stains: vertical streaks
+  for (let i = 0; i < 40; i++) {
+    m.fillStyle = 'rgba(0,0,0,0.10)';
+    m.fillRect(rand() * W, rand() * H * 0.5, 2 + rand() * 6, 40 + rand() * 200);
+  }
+  const mk = (canvas) => {
+    const t = new THREE.CanvasTexture(canvas);
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.wrapS = THREE.RepeatWrapping; t.wrapT = THREE.RepeatWrapping;
+    t.anisotropy = 8;
+    return t;
+  };
+  return { map: mk(mapC), emissiveMap: mk(glowC) };
+}
+
+// Worn lane paint: a colour strip with chipped alpha so the asphalt shows through.
+export function makePaintTexture(color = '#ece8dc') {
+  return makeCanvasTexture(256, 64, (ctx, w, h) => {
+    const rand = mulberry32(hashString(color) & 0xffff);
+    ctx.fillStyle = color;
     ctx.fillRect(0, 0, w, h);
-    ctx.fillStyle = 'rgba(255,255,255,0.06)';
-    ctx.fillRect(0, 0, w, 5);
-    const cols = 4, rows = 8;
-    const cw = w / cols, ch = h / rows;
-    for (let r = 0; r < rows; r++) {
-      for (let c = 0; c < cols; c++) {
-        const lit = rand() < 0.58;
-        const x = c * cw + 5, y = r * ch + 7, ww = cw - 10, wh = ch - 13;
-        if (lit) {
-          ctx.fillStyle = palette[Math.floor(rand() * palette.length)];
-          ctx.globalAlpha = 0.55 + rand() * 0.45;
-        } else {
-          ctx.fillStyle = '#06070c';
-          ctx.globalAlpha = 1;
-        }
-        ctx.fillRect(x, y, ww, wh);
-        if (lit) {
-          ctx.globalAlpha = 0.35;
-          ctx.fillStyle = '#000';
-          ctx.fillRect(x + ww * 0.45, y, 2, wh);
-          ctx.fillRect(x, y + wh * 0.5, ww, 2);
-          ctx.globalAlpha = 1;
-        }
+    for (let i = 0; i < 26; i++) {
+      ctx.fillStyle = rand() > 0.5 ? 'rgba(255,255,255,0.10)' : 'rgba(0,0,0,0.10)';
+      ctx.fillRect(rand() * w, rand() * h, 10 + rand() * 50, 2 + rand() * 8);
+    }
+    ctx.fillStyle = 'rgba(20,20,24,0.35)';
+    for (let i = 0; i < 40; i++) {
+      const edge = rand() < 0.5 ? 0 : h - 4;
+      ctx.fillRect(rand() * w, edge + rand() * 4, 6 + rand() * 18, 2 + rand() * 4);
+    }
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.fillStyle = '#000';
+    for (let i = 0; i < 70; i++) {
+      ctx.globalAlpha = 0.45 + rand() * 0.5;
+      ctx.beginPath();
+      ctx.ellipse(rand() * w, rand() * h, 1 + rand() * 5, 1 + rand() * 3, rand() * 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 0.6;
+    for (let i = 0; i < 14; i++) ctx.fillRect(rand() * w, rand() * h, 8 + rand() * 30, 1 + rand() * 1.5);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+  }, { clampT: true, aniso: 8 });
+}
+
+// Rock face for cliffs, mesas and boulders: wavy strata bands, cracks, grit and an
+// optional snow cap on the top edge (the top row of the canvas maps to the top of the mesh).
+export function makeRockTexture(base = '#5a3324', opts = {}) {
+  const { snow = 0 } = opts;
+  const W = 256, H = 256;
+  return makeCanvasTexture(W, H, (ctx, w, h) => {
+    const rand = mulberry32(hashString(base) * 31 + 77);
+    const [br, bg, bb] = hexRgb(base);
+    // dark base shows through between bands as bedding shadows
+    ctx.fillStyle = shadeHex(base, 0.5);
+    ctx.fillRect(0, 0, w, h);
+    const bands = 10 + Math.floor(rand() * 5);
+    for (let b = 0; b < bands; b++) {
+      const y0 = (b / bands) * h, y1 = ((b + 1) / bands) * h;
+      const f = 0.66 + rand() * 0.62;
+      const k = 1 + Math.floor(rand() * 2), ph = rand() * 6.28, ph2 = rand() * 6.28;
+      const amp = 3 + rand() * 6;
+      const wave = (x) => Math.sin((x / w) * Math.PI * 2 * k + ph) * amp + Math.sin((x / w) * Math.PI * 2 * (k + 1) + ph2) * amp * 0.5;
+      ctx.fillStyle = `rgb(${Math.round(br * 255 * f)},${Math.round(bg * 255 * f)},${Math.round(bb * 255 * f)})`;
+      ctx.beginPath();
+      for (let x = 0; x <= w; x += 4) ctx.lineTo(x, y0 + wave(x) - 2);
+      for (let x = w; x >= 0; x -= 4) ctx.lineTo(x, y1 + wave(x) + 2);
+      ctx.closePath();
+      ctx.fill();
+    }
+    // vertical water streaks and cracks
+    for (let i = 0; i < 16; i++) {
+      let x = rand() * w, y = rand() * h;
+      ctx.strokeStyle = i % 3 === 0 ? 'rgba(0,0,0,0.42)' : 'rgba(0,0,0,0.18)';
+      ctx.lineWidth = 1 + rand() * 1.6;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      const len = 18 + rand() * 70;
+      for (let s = 0; s < 5; s++) { x += (rand() - 0.5) * 14; y += len / 5; ctx.lineTo(x, y); }
+      ctx.stroke();
+    }
+    speckle(ctx, w, h, rand, 900, ['rgba(255,255,255,0.07)', 'rgba(0,0,0,0.16)', 'rgba(0,0,0,0.08)'], 1, 3);
+    if (snow > 0) {
+      const g = ctx.createLinearGradient(0, 0, 0, h * 0.58);
+      g.addColorStop(0, `rgba(232,246,255,${0.94 * snow})`);
+      g.addColorStop(0.45, `rgba(214,238,252,${0.58 * snow})`);
+      g.addColorStop(1, 'rgba(210,235,250,0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, w, h * 0.58);
+      for (let i = 0; i < 26; i++) {
+        ctx.fillStyle = `rgba(226,243,255,${(0.25 + rand() * 0.5) * snow})`;
+        ctx.beginPath();
+        ctx.ellipse(rand() * w, rand() * h * 0.42, 8 + rand() * 18, 3 + rand() * 8, 0, 0, Math.PI * 2);
+        ctx.fill();
       }
     }
-    ctx.fillStyle = 'rgba(0,0,0,0.45)';
-    ctx.fillRect(0, h - 10, w, 10);
-    speckle(ctx, w, h, rand, 120, ['rgba(255,255,255,0.05)', 'rgba(0,0,0,0.2)'], 1, 3);
-  });
+  }, { aniso: 4 });
+}
+
+// Corrugated shipping container side: ribs, rails, grime, rust and stencil marks.
+export function makeContainerTexture(color = '#1f6f78') {
+  return makeCanvasTexture(512, 256, (ctx, w, h) => {
+    const rand = mulberry32(hashString(color) & 0xffff);
+    ctx.fillStyle = color;
+    ctx.fillRect(0, 0, w, h);
+    for (let x = 0; x < w; x += 18) {
+      ctx.fillStyle = 'rgba(255,255,255,0.10)'; ctx.fillRect(x, 16, 5, h - 32);
+      ctx.fillStyle = 'rgba(0,0,0,0.26)'; ctx.fillRect(x + 9, 16, 6, h - 32);
+      ctx.fillStyle = 'rgba(0,0,0,0.10)'; ctx.fillRect(x + 15, 16, 3, h - 32);
+    }
+    ctx.fillStyle = 'rgba(0,0,0,0.38)'; ctx.fillRect(0, 0, w, 16); ctx.fillRect(0, h - 16, w, 16);
+    ctx.fillStyle = 'rgba(255,255,255,0.14)'; ctx.fillRect(0, 16, w, 3); ctx.fillRect(0, h - 19, w, 3);
+    ctx.fillStyle = 'rgba(0,0,0,0.30)'; ctx.fillRect(0, 0, 12, h); ctx.fillRect(w - 12, 0, 12, h);
+    for (let i = 0; i < 260; i++) {
+      ctx.fillStyle = rand() < 0.5 ? 'rgba(0,0,0,0.12)' : 'rgba(255,255,255,0.05)';
+      ctx.fillRect(rand() * w, rand() * h, 2 + rand() * 40, 1 + rand() * 3);
+    }
+    for (let i = 0; i < 26; i++) {
+      ctx.fillStyle = `rgba(${86 + rand() * 30},${50 + rand() * 20},${24 + rand() * 12},${0.25 + rand() * 0.3})`;
+      ctx.fillRect(rand() * w, 16 + rand() * 40, 3 + rand() * 8, 20 + rand() * 70);
+      if (rand() < 0.5) ctx.fillRect(rand() * w, h - 26 - rand() * 20, 4 + rand() * 14, 4 + rand() * 10);
+    }
+    ctx.fillStyle = 'rgba(240,238,228,0.55)';
+    ctx.fillRect(40, 44, 46, 12); ctx.fillRect(40, 62, 28, 5);
+    ctx.fillRect(w - 120, 44, 60, 12); ctx.fillRect(w - 104, 62, 32, 5);
+  }, { aniso: 8 });
 }
 
 function fitFont(ctx, text, maxWidth, startSize, family, weight = '700') {
@@ -643,6 +1077,659 @@ export function makeBillboardMaterial(opts = {}) {
     ctx.fillRect(48, ch - 36, 160, 6);
   }, { clampS: true, clampT: true });
   return new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide });
+}
+
+// ---------------------------------------------------------------------------
+// Vehicle surfaces: paint, carbon, glass, metal, wheels, lamps, exhaust
+// ---------------------------------------------------------------------------
+
+// Read a grayscale canvas into a Float32Array (0..1, canvas row order).
+function canvasGray(canvas) {
+  const w = canvas.width, h = canvas.height;
+  const d = canvas.getContext('2d').getImageData(0, 0, w, h).data;
+  const out = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) out[i] = d[i * 4] / 255;
+  return out;
+}
+
+function grayCanvas(w, h, fill = '#808080') {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const x = c.getContext('2d');
+  x.fillStyle = fill; x.fillRect(0, 0, w, h);
+  return [c, x];
+}
+
+// Texture set from separately painted canvases: colour, height (normal) and roughness.
+function canvasSurface(colorC, roughC, heightC, opts = {}) {
+  const { normalStrength = 2, aniso = 8, clamp: doClamp = false } = opts;
+  const w = colorC.width, h = colorC.height;
+  const wrap = doClamp ? THREE.ClampToEdgeWrapping : THREE.RepeatWrapping;
+  const map = new THREE.CanvasTexture(colorC);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.wrapS = wrap; map.wrapT = wrap; map.anisotropy = aniso;
+  const res = { map };
+  if (heightC) {
+    res.normalMap = normalTexture(canvasGray(heightC), w, h, normalStrength, aniso);
+    res.normalMap.wrapS = wrap; res.normalMap.wrapT = wrap;
+  }
+  if (roughC) {
+    res.roughnessMap = roughTexture(canvasGray(roughC), w, h, aniso);
+    res.roughnessMap.wrapS = wrap; res.roughnessMap.wrapT = wrap;
+  }
+  return res;
+}
+
+function glowTexture(canvas) {
+  const t = new THREE.CanvasTexture(canvas);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = THREE.ClampToEdgeWrapping; t.wrapT = THREE.ClampToEdgeWrapping;
+  t.anisotropy = 4;
+  return t;
+}
+
+// Lens set: one draw(ctx, mode) routine paints the colour ('c'), glow ('g'), height ('h')
+// and roughness ('r') canvases; the glow canvas becomes a clamped emissive map.
+function lensSurface(W, H, draw, normalStrength) {
+  const [colC, col] = grayCanvas(W, H);
+  const [glowC, gl] = grayCanvas(W, H, '#000');
+  const [hgtC, hg] = grayCanvas(W, H);
+  const [rghC, rg] = grayCanvas(W, H);
+  draw(col, 'c'); draw(gl, 'g'); draw(hg, 'h'); draw(rg, 'r');
+  const surf = canvasSurface(colC, rghC, hgtC, { normalStrength, clamp: true });
+  surf.emissiveMap = glowTexture(glowC);
+  return surf;
+}
+
+// Set the repeat of every map in a baked surface (emissiveMap exists only on lens sets).
+function setRepeat(surf, rx, ry = rx) {
+  for (const k of ['map', 'normalMap', 'roughnessMap', 'emissiveMap']) {
+    if (surf[k]) surf[k].repeat.set(rx, ry);
+  }
+}
+
+// Brushed metal disc sample: concentric lathe rings and angular streak noise, from
+// centre (0.5, 0.5). Used by wheel faces and the showroom turntable deck.
+function discBrush(u, v, noise, { count, ringCount, wobble, lobes, twist }) {
+  const dx = u - 0.5, dy = v - 0.5;
+  const rad = Math.sqrt(dx * dx + dy * dy) * 2;
+  const ang = Math.atan2(dy, dx);
+  const rings = 0.5 + 0.5 * Math.sin(rad * Math.PI * 2 * ringCount + Math.sin(ang * lobes) * wobble);
+  const ai = ((ang / (Math.PI * 2) + 0.5) * count + rad * twist) % count;
+  const a0 = Math.floor(ai), af = ai - a0, as = af * af * (3 - 2 * af);
+  const streak = noise[a0 % count] * (1 - as) + noise[(a0 + 1) % count] * as;
+  return { rad, rings, streak };
+}
+
+// Car paint: near-white tone map, orange-peel normal, and a gloss map centred on 0.5.
+// Materials multiply the gloss map by a scalar, so races can stay duller than the showroom.
+function bakePaintMaps() {
+  const S = 512;
+  const cloud = fbmField(S, S, 7101, [[3, 3, 0.55], [7, 7, 0.3], [15, 15, 0.15]]);
+  const fine = fbmField(S, S, 7102, [[36, 36, 0.55], [84, 84, 0.45]]);
+  const grain = noiseField(S, S, 240, 240, 7103);
+  const wipeH = noiseField(S, S, 3, 70, 7104);
+  const wipeV = noiseField(S, S, 70, 3, 7105);
+  const swirl = noiseField(S, S, 26, 26, 7106);
+  const dust = fbmField(S, S, 7107, [[5, 5, 0.6], [13, 13, 0.4]]);
+  return bakeSurface(S, S, (x, y, u, v, i, px) => {
+    const wl = sstep(0.965, 0.995, ridge(wipeH, i)) + sstep(0.97, 0.995, ridge(wipeV, i)) * 0.8;
+    const sw = sstep(0.975, 0.998, ridge(swirl, i));
+    const scuff = sstep(0.72, 0.92, dust[i]);
+    const tone = 0.935 + (cloud[i] - 0.5) * 0.08 + (fine[i] - 0.5) * 0.04 + (grain[i] - 0.5) * 0.025 - scuff * 0.045;
+    const c = clamp01(tone) * 255;
+    px.r = c; px.g = c; px.b = c;
+    px.h = 0.5 + (fine[i] - 0.5) * 0.22 + (grain[i] - 0.5) * 0.12 + (cloud[i] - 0.5) * 0.1;
+    px.rough = clamp01(0.5 + (cloud[i] - 0.5) * 0.42 + (fine[i] - 0.5) * 0.16 + scuff * 0.3 + wl * 0.3 + sw * 0.28);
+  }, { normalStrength: 1.8 });
+}
+
+// Carbon fibre: 2x2 twill weave with fibre striations and resin gloss variation.
+function bakeCarbonMaps() {
+  const S = 256, cell = 16;
+  const cloud = fbmField(S, S, 7201, [[4, 4, 0.6], [10, 10, 0.4]]);
+  const dust = fbmField(S, S, 7202, [[6, 6, 0.55], [16, 16, 0.45]]);
+  return bakeSurface(S, S, (x, y, u, v, i, px) => {
+    const cx = Math.floor(x / cell), cy = Math.floor(y / cell);
+    const lx = (x % cell) / cell, ly = (y % cell) / cell;
+    const over = (((cx + cy) & 3) < 2);
+    const across = over ? ly : lx, along = over ? lx : ly;
+    const prof = Math.pow(Math.sin(Math.PI * across), 0.7);
+    const fib = 0.5 + 0.5 * Math.sin(across * Math.PI * 10 + Math.sin(along * Math.PI * 2) * 0.8 + cx * 0.9 + cy * 1.3);
+    const seam = 1 - sstep(0.0, 0.09, Math.min(across, 1 - across));
+    const scuff = sstep(0.7, 0.92, dust[i]);
+    let tone = (over ? 0.105 : 0.058) * (0.72 + fib * 0.42 + prof * 0.34) + (cloud[i] - 0.5) * 0.02 + scuff * 0.075;
+    tone *= 1 - seam * 0.35;
+    const r = clamp01(tone) * 255;
+    px.r = r; px.g = r * 1.02; px.b = r * 1.12;
+    px.h = 0.3 + prof * 0.46 + fib * 0.1 - seam * 0.18 + (cloud[i] - 0.5) * 0.05;
+    px.rough = clamp01((over ? 0.32 : 0.52) + (fib - 0.5) * 0.14 + (cloud[i] - 0.5) * 0.24 + scuff * 0.34 + seam * 0.2);
+  }, { normalStrength: 2.4 });
+}
+
+// Glass: tint and dust film on the colour map, smudges, water spots and wipe lines
+// on the gloss map, roller-wave distortion on the normal map.
+function bakeGlassMaps() {
+  const S = 512;
+  const smudge = fbmField(S, S, 7301, [[2, 2, 0.5], [5, 5, 0.3], [11, 11, 0.2]]);
+  const dust = fbmField(S, S, 7302, [[4, 4, 0.55], [9, 9, 0.45]]);
+  const spots = noiseField(S, S, 30, 30, 7303);
+  const wipeH = noiseField(S, S, 70, 4, 7304);
+  const wipeV = noiseField(S, S, 4, 40, 7305);
+  const fine = noiseField(S, S, 150, 150, 7306);
+  const wave = fbmField(S, S, 7307, [[3, 3, 0.6], [8, 8, 0.4]]);
+  return bakeSurface(S, S, (x, y, u, v, i, px) => {
+    const dustF = sstep(0.48, 0.84, dust[i] * 0.72 + smudge[i] * 0.28);
+    const ring = sstep(0.60, 0.64, spots[i]) * (1 - sstep(0.64, 0.70, spots[i]));
+    const drop = sstep(0.70, 0.76, spots[i]);
+    const wipe = sstep(0.958, 0.995, ridge(wipeH, i)) * 0.7 + sstep(0.965, 0.995, ridge(wipeV, i)) * 0.4;
+    const lum = clamp01(0.36 + dustF * 0.3 + ring * 0.16 + drop * 0.08 - wipe * 0.12 + (fine[i] - 0.5) * 0.05);
+    px.r = lum * 0.84 * 255; px.g = lum * 0.96 * 255; px.b = lum * 1.08 * 255;
+    px.h = 0.5 + (wave[i] - 0.5) * 0.3 + drop * 0.08 + ring * 0.05;
+    px.rough = clamp01(0.04 + dustF * 0.25 + ring * 0.22 + drop * 0.1 + (smudge[i] - 0.5) * 0.08 + wipe * 0.09);
+  }, { normalStrength: 0.9 });
+}
+
+// Chrome and bare metal: brushed streaks, hairline scratches, tarnish and water haze.
+function bakeMetalMaps() {
+  const S = 256;
+  const cloud = fbmField(S, S, 7401, [[3, 3, 0.5], [8, 8, 0.3], [18, 18, 0.2]]);
+  const brushedH = noiseField(S, S, 3, 90, 7402);
+  const brushedV = noiseField(S, S, 90, 3, 7403);
+  const scratch = noiseField(S, S, 14, 70, 7404);
+  const tarnish = fbmField(S, S, 7405, [[5, 5, 0.6], [12, 12, 0.4]]);
+  const grain = noiseField(S, S, 150, 150, 7406);
+  return bakeSurface(S, S, (x, y, u, v, i, px) => {
+    const br = (brushedH[i] - 0.5) * 0.55 + (brushedV[i] - 0.5) * 0.25;
+    const sc = sstep(0.955, 0.995, ridge(scratch, i)) * 0.8;
+    const tar = sstep(0.55, 0.9, tarnish[i]);
+    const tone = clamp01(0.94 + (cloud[i] - 0.5) * 0.07 + br * 0.09 + sc * 0.08 - tar * 0.07 + (grain[i] - 0.5) * 0.02);
+    const c = tone * 255;
+    px.r = c; px.g = c; px.b = c * 1.01;
+    px.h = 0.5 + br * 0.35 + sc * 0.2 + (grain[i] - 0.5) * 0.1;
+    px.rough = clamp01(0.5 + (cloud[i] - 0.5) * 0.3 + br * 0.34 + tar * 0.36 + sc * 0.3);
+  }, { normalStrength: 1.6 });
+}
+
+// Rim face: lathe rings, radial brushing, brake dust near the hub and curb scuffs.
+function bakeRimMaps() {
+  const S = 256;
+  const angNoise = randField(720, 7502);
+  const dust = fbmField(S, S, 7503, [[3, 3, 0.6], [7, 7, 0.4]]);
+  const scuff = noiseField(S, S, 16, 16, 7504);
+  return bakeSurface(S, S, (x, y, u, v, i, px) => {
+    const { rad, rings, streak } = discBrush(u, v, angNoise, { count: 720, ringCount: 34, wobble: 0.6, lobes: 3, twist: 26 });
+    const dustAmt = sstep(0.42, 0.86, dust[i] * 0.72 + (1 - clamp01(rad)) * 0.32);
+    const scuffAmt = sstep(0.8, 0.94, rad) * sstep(0.52, 0.82, scuff[i]);
+    const recess = 0.52 + 0.48 * sstep(0.42, 0.7, rad);
+    const tone = (0.8 + (rings - 0.5) * 0.1 + (streak - 0.5) * 0.1 - dustAmt * 0.14 - scuffAmt * 0.2) * recess;
+    const c = clamp01(tone) * 255;
+    px.r = c; px.g = c * 0.99; px.b = c * 0.97;
+    px.h = 0.5 + (rings - 0.5) * 0.24 + (streak - 0.5) * 0.14 + dustAmt * 0.05 - scuffAmt * 0.12;
+    px.rough = clamp01(0.5 + (streak - 0.5) * 0.34 + (rings - 0.5) * 0.1 + dustAmt * 0.38 + scuffAmt * 0.25 + (1 - recess) * 0.2);
+  }, { normalStrength: 1.8 });
+}
+
+// Plain black rubber for tire shoulders and trim.
+function bakeRubberMaps() {
+  const S = 128;
+  const cloud = fbmField(S, S, 7601, [[4, 4, 0.6], [10, 10, 0.4]]);
+  const grain = noiseField(S, S, 60, 60, 7602);
+  return bakeSurface(S, S, (x, y, u, v, i, px) => {
+    px.h = 0.5 + (grain[i] - 0.5) * 0.32 + (cloud[i] - 0.5) * 0.12;
+    px.rough = clamp01(0.86 + (cloud[i] - 0.5) * 0.24 + (grain[i] - 0.5) * 0.1);
+  }, { normalStrength: 1.4, noColor: true });
+}
+
+// Tire tread: four circumferential grooves, chevron lateral grooves, sipes, dusty cuts.
+// u wraps around the tire, v runs across the tread width.
+function bakeTreadMaps() {
+  const W = 512, H = 256, blocks = 20;
+  const grain = noiseField(W, H, 180, 90, 7611);
+  const worn = fbmField(W, H, 7612, [[3, 2, 0.6], [7, 4, 0.4]]);
+  const grooves = [0.21, 0.40, 0.60, 0.79];
+  return bakeSurface(W, H, (x, y, u, v, i, px) => {
+    const half = Math.abs(v - 0.5) * 2;
+    let gv = 9;
+    for (const g of grooves) gv = Math.min(gv, Math.abs(v - g));
+    const circ = 1 - sstep(0.013, 0.025, gv);
+    const phase = ((u * blocks + half * 0.55) % 1 + 1) % 1;
+    const latW = 0.055 + half * 0.028;
+    const lat = (1 - sstep(latW * 0.5, latW, Math.abs(phase - 0.5))) * sstep(0.055, 0.1, Math.abs(v - 0.5));
+    const sp = ((u * blocks * 2 + half * 1.4) % 1 + 1) % 1;
+    const sipe = (1 - sstep(0.02, 0.045, Math.abs(sp - 0.5))) * (1 - circ) * (0.3 + half * 0.45);
+    const groove = clamp01(Math.max(circ, lat, sipe * 0.75));
+    const edge = sstep(0.86, 1.0, half);
+    const crown = 0.63 - edge * 0.13 + (worn[i] - 0.5) * 0.06 + (grain[i] - 0.5) * 0.05;
+    px.h = mixNum(crown, 0.24 + (grain[i] - 0.5) * 0.06, groove);
+    const wear = 0.3 + sstep(0.35, 0.8, worn[i]) * 0.5;
+    const blockTone = 0.09 + wear * 0.045 + (grain[i] - 0.5) * 0.02;
+    const dirtTone = 0.175 + (grain[i] - 0.5) * 0.05;
+    const c = mixNum(blockTone, dirtTone, groove);
+    px.r = c * 255; px.g = c * 0.97 * 255; px.b = c * 0.92 * 255;
+    px.rough = clamp01(mixNum(0.74 + (worn[i] - 0.5) * 0.14, 0.96, groove));
+  }, { normalStrength: 3.2 });
+}
+
+// Raised lettering curved around a circle, upright on the top arc or the bottom arc.
+function drawArcText(ctx, text, cx, cy, radius, centerAngle, bottom) {
+  const fontPx = Math.round(radius * 0.185);
+  ctx.save();
+  ctx.font = `900 ${fontPx}px "Arial Black", Arial, sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const chars = [...text];
+  const gap = fontPx * 0.16;
+  const widths = chars.map((ch) => ctx.measureText(ch).width + gap);
+  const total = widths.reduce((a, b) => a + b, 0);
+  const span = total / radius;
+  const dir = bottom ? -1 : 1;
+  let a = -span / 2;
+  for (let i = 0; i < chars.length; i++) {
+    const w = widths[i];
+    const off = a + w / 2 / radius;
+    const angle = centerAngle + dir * off;
+    ctx.save();
+    ctx.translate(cx + Math.cos(angle) * radius, cy + Math.sin(angle) * radius);
+    ctx.rotate(angle + (bottom ? -Math.PI / 2 : Math.PI / 2));
+    ctx.fillText(chars[i], 0, 0);
+    ctx.restore();
+    a += w / radius;
+  }
+  ctx.restore();
+}
+
+// Tire sidewall: concentric ribs, raised lettering, rim-protector bead, scuffs and dust.
+function bakeSidewallMaps() {
+  const S = 512, C = S / 2;
+  const [colC, col] = grayCanvas(S, S, '#131317');
+  const [hgtC, hgt] = grayCanvas(S, S, '#5e5e5e');
+  const [rghC, rgh] = grayCanvas(S, S, '#e2e2e2');
+  const rand = mulberry32(8101);
+  const g = col.createRadialGradient(C, C, S * 0.12, C, C, S * 0.5);
+  g.addColorStop(0, '#1a1a1e'); g.addColorStop(0.62, '#131317'); g.addColorStop(1, '#0b0b0d');
+  col.fillStyle = g; col.fillRect(0, 0, S, S);
+  for (let r = 150; r <= 250; r += 7) {
+    col.strokeStyle = 'rgba(255,255,255,0.03)'; col.lineWidth = 1;
+    col.beginPath(); col.arc(C, C, r, 0, Math.PI * 2); col.stroke();
+    col.strokeStyle = 'rgba(0,0,0,0.2)';
+    col.beginPath(); col.arc(C, C, r + 2.2, 0, Math.PI * 2); col.stroke();
+    hgt.strokeStyle = 'rgba(255,255,255,0.18)'; hgt.lineWidth = 1;
+    hgt.beginPath(); hgt.arc(C, C, r, 0, Math.PI * 2); hgt.stroke();
+  }
+  for (const [ctx, style] of [[col, '#26262b'], [hgt, '#c4c4c4'], [rgh, '#c0c0c0']]) {
+    ctx.strokeStyle = style; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.arc(C, C, 163, 0, Math.PI * 2); ctx.stroke();
+  }
+  for (let k = 0; k < 7; k++) {
+    const r0 = 170 + rand() * 60, a0 = rand() * 6.28, len = 0.25 + rand() * 0.8, lw = 2 + rand() * 6;
+    col.strokeStyle = `rgba(150,140,126,${0.06 + rand() * 0.11})`; col.lineWidth = lw;
+    col.beginPath(); col.arc(C, C, r0, a0, a0 + len); col.stroke();
+    hgt.strokeStyle = 'rgba(40,40,40,0.5)'; hgt.lineWidth = Math.max(1.5, lw * 0.6);
+    hgt.beginPath(); hgt.arc(C, C, r0, a0, a0 + len); hgt.stroke();
+    rgh.strokeStyle = 'rgba(255,255,255,0.5)'; rgh.lineWidth = lw;
+    rgh.beginPath(); rgh.arc(C, C, r0, a0, a0 + len); rgh.stroke();
+  }
+  const tr = 186;
+  for (const [ctx, style] of [[col, '#53535c'], [hgt, '#e8e8e8'], [rgh, '#b4b4b4']]) {
+    ctx.fillStyle = style;
+    drawArcText(ctx, 'REDLINE 2044', C, C, tr, -Math.PI / 2, false);
+    drawArcText(ctx, 'RADIAL · TUBELESS', C, C, tr, Math.PI / 2, true);
+  }
+  return canvasSurface(colC, rghC, hgtC, { normalStrength: 2.2 });
+}
+
+// Chassis and underbody: road dust, grime blotches and coarse grit on dark steel.
+function bakeGrimeMaps() {
+  const S = 256;
+  const cloud = fbmField(S, S, 7651, [[3, 3, 0.55], [8, 8, 0.3], [19, 19, 0.15]]);
+  const dust = fbmField(S, S, 7652, [[5, 5, 0.6], [14, 14, 0.4]]);
+  const grain = noiseField(S, S, 130, 130, 7653);
+  return bakeSurface(S, S, (x, y, u, v, i, px) => {
+    const d = sstep(0.46, 0.86, dust[i] * 0.7 + cloud[i] * 0.3);
+    const base = 0.085 + (cloud[i] - 0.5) * 0.03 + (grain[i] - 0.5) * 0.025;
+    const r = mixNum(base, 0.23 + (grain[i] - 0.5) * 0.05, d * 0.7);
+    px.r = r * 255; px.g = r * 0.95 * 255; px.b = r * 0.86 * 255;
+    px.h = 0.5 + (grain[i] - 0.5) * 0.3 + (cloud[i] - 0.5) * 0.15 + d * 0.06;
+    px.rough = clamp01(0.58 + d * 0.3 + (grain[i] - 0.5) * 0.1 + (cloud[i] - 0.5) * 0.12);
+  }, { normalStrength: 1.8 });
+}
+
+// Exhaust pipe: polished steel, straw and blue heat tint, soot toward the tip (canvas bottom).
+function bakeExhaustMaps() {
+  const W = 64, H = 256;
+  const cloud = fbmField(W, H, 7701, [[3, 4, 0.6], [6, 10, 0.4]]);
+  const grain = noiseField(W, H, 20, 70, 7702);
+  return bakeSurface(W, H, (x, y, u, v, i, px) => {
+    const tip = y / (H - 1);
+    const soot = sstep(0.32, 0.86, tip) * (0.7 + 0.3 * (0.5 + 0.5 * Math.sin(u * Math.PI * 4 + cloud[i] * 5)));
+    const straw = sstep(0.14, 0.28, tip) * (1 - sstep(0.3, 0.44, tip));
+    const blue = sstep(0.28, 0.4, tip) * (1 - sstep(0.46, 0.62, tip));
+    const g0 = (cloud[i] - 0.5) * 0.1 + (grain[i] - 0.5) * 0.05;
+    let r = 0.74 + g0, gg = 0.76 + g0, b = 0.8 + g0;
+    r = mixNum(r, 0.82, straw * 0.55); gg = mixNum(gg, 0.66, straw * 0.55); b = mixNum(b, 0.44, straw * 0.55);
+    r = mixNum(r, 0.4, blue * 0.6); gg = mixNum(gg, 0.5, blue * 0.6); b = mixNum(b, 0.74, blue * 0.6);
+    r = mixNum(r, 0.05, soot); gg = mixNum(gg, 0.046, soot); b = mixNum(b, 0.045, soot);
+    px.r = clamp01(r) * 255; px.g = clamp01(gg) * 255; px.b = clamp01(b) * 255;
+    px.h = 0.5 + (grain[i] - 0.5) * 0.26 + soot * 0.1;
+    px.rough = clamp01(0.22 + straw * 0.12 + blue * 0.18 + soot * 0.68 + (grain[i] - 0.5) * 0.08);
+  }, { normalStrength: 1.5, aniso: 4 });
+}
+
+// Headlight lens: reflector housing with two round projectors, separate glow map.
+function bakeHeadLensMaps() {
+  const W = 256, H = 128, TAU = Math.PI * 2;
+  const draw = (ctx, mode) => {
+    const cy = H * 0.5, R = H * 0.37;
+    if (mode === 'c') {
+      const bg = ctx.createLinearGradient(0, 0, 0, H);
+      bg.addColorStop(0, '#3a3d44'); bg.addColorStop(0.5, '#181a1f'); bg.addColorStop(1, '#0c0d10');
+      ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+      for (let y = 4; y < H; y += 5) { ctx.fillStyle = 'rgba(255,255,255,0.05)'; ctx.fillRect(0, y, W, 1); }
+      ctx.strokeStyle = 'rgba(190,195,205,0.5)'; ctx.lineWidth = 3; ctx.strokeRect(3, 3, W - 6, H - 6);
+    } else if (mode === 'g') {
+      ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+    } else if (mode === 'h') {
+      ctx.fillStyle = '#5a5a5a'; ctx.fillRect(0, 0, W, H);
+      for (let y = 4; y < H; y += 5) { ctx.fillStyle = '#6a6a6a'; ctx.fillRect(0, y, W, 2); }
+    } else {
+      ctx.fillStyle = '#6a6a6a'; ctx.fillRect(0, 0, W, H);
+    }
+    for (const cx of [W * 0.27, W * 0.73]) {
+      if (mode === 'c') {
+        ctx.fillStyle = '#08090c'; ctx.beginPath(); ctx.arc(cx, cy, R * 1.08, 0, TAU); ctx.fill();
+        const rf = ctx.createRadialGradient(cx, cy, R * 0.2, cx, cy, R);
+        rf.addColorStop(0, '#e8ecf2'); rf.addColorStop(0.45, '#9aa4b2'); rf.addColorStop(0.8, '#4a525e'); rf.addColorStop(1, '#1a1d22');
+        ctx.fillStyle = rf; ctx.beginPath(); ctx.arc(cx, cy, R, 0, TAU); ctx.fill();
+        ctx.fillStyle = '#07090c'; ctx.beginPath(); ctx.arc(cx, cy, R * 0.66, 0, TAU); ctx.fill();
+        const lg = ctx.createRadialGradient(cx - R * 0.15, cy - R * 0.15, 1, cx, cy, R * 0.62);
+        lg.addColorStop(0, '#ffffff'); lg.addColorStop(0.35, '#bfe0ff'); lg.addColorStop(0.75, '#39557a'); lg.addColorStop(1, '#0c1420');
+        ctx.fillStyle = lg; ctx.beginPath(); ctx.arc(cx, cy, R * 0.62, 0, TAU); ctx.fill();
+        ctx.strokeStyle = 'rgba(255,255,255,0.5)'; ctx.lineWidth = 1.5;
+        for (const k of [0.34, 0.5]) { ctx.beginPath(); ctx.arc(cx, cy, R * k, 0, TAU); ctx.stroke(); }
+      } else if (mode === 'g') {
+        const core = ctx.createRadialGradient(cx, cy, 0, cx, cy, R * 0.62);
+        core.addColorStop(0, 'rgba(255,255,255,1)'); core.addColorStop(0.38, 'rgba(255,238,200,0.92)'); core.addColorStop(0.8, 'rgba(255,206,140,0.42)'); core.addColorStop(1, 'rgba(255,190,110,0.05)');
+        ctx.fillStyle = core; ctx.beginPath(); ctx.arc(cx, cy, R * 0.62, 0, TAU); ctx.fill();
+        const outer = ctx.createRadialGradient(cx, cy, R * 0.62, cx, cy, R);
+        outer.addColorStop(0, 'rgba(255,224,170,0.5)'); outer.addColorStop(0.6, 'rgba(255,200,130,0.22)'); outer.addColorStop(1, 'rgba(255,190,120,0.05)');
+        ctx.fillStyle = outer; ctx.beginPath(); ctx.arc(cx, cy, R, 0, TAU); ctx.fill();
+      } else if (mode === 'h') {
+        ctx.strokeStyle = '#d8d8d8'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(cx, cy, R * 0.86, 0, TAU); ctx.stroke();
+        const hgd = ctx.createRadialGradient(cx, cy, 0, cx, cy, R * 0.62);
+        hgd.addColorStop(0, '#f0f0f0'); hgd.addColorStop(0.7, '#c8c8c8'); hgd.addColorStop(1, '#909090');
+        ctx.fillStyle = hgd; ctx.beginPath(); ctx.arc(cx, cy, R * 0.62, 0, TAU); ctx.fill();
+      } else {
+        ctx.fillStyle = '#2a2a2a'; ctx.beginPath(); ctx.arc(cx, cy, R * 0.62, 0, TAU); ctx.fill();
+      }
+    }
+  };
+  return lensSurface(W, H, draw, 2.2);
+}
+
+// Tail light bar: a row of LED cells in a dark bezel.
+function bakeTailLensMaps() {
+  const W = 256, H = 64;
+  const draw = (ctx, mode) => {
+    if (mode === 'c') {
+      const bg = ctx.createLinearGradient(0, 0, 0, H);
+      bg.addColorStop(0, '#2b1216'); bg.addColorStop(0.5, '#12080a'); bg.addColorStop(1, '#070506');
+      ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = 'rgba(255,255,255,0.07)'; for (let y = 6; y < H; y += 8) ctx.fillRect(6, y, W - 12, 2);
+    } else if (mode === 'g') {
+      ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+    } else if (mode === 'h') {
+      ctx.fillStyle = '#5c5c5c'; ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = '#6e6e6e'; for (let y = 6; y < H; y += 8) ctx.fillRect(6, y, W - 12, 2);
+    } else {
+      ctx.fillStyle = '#787878'; ctx.fillRect(0, 0, W, H);
+    }
+    const n = 12, x0 = 12, cw = (W - 24) / n;
+    for (let i = 0; i < n; i++) {
+      const x = x0 + i * cw + 2, y = 14, ww = cw - 4, hh = H - 28;
+      if (mode === 'c') {
+        const cg = ctx.createLinearGradient(0, y, 0, y + hh);
+        cg.addColorStop(0, '#ff6a58'); cg.addColorStop(0.45, '#c41f2c'); cg.addColorStop(1, '#5c0d14');
+        ctx.fillStyle = cg; ctx.fillRect(x, y, ww, hh);
+        ctx.fillStyle = 'rgba(255,220,200,0.5)'; ctx.fillRect(x + ww * 0.25, y + hh * 0.18, ww * 0.5, hh * 0.22);
+      } else if (mode === 'g') {
+        const k = 0.72 + 0.28 * Math.sin((i / n) * Math.PI);
+        const core = ctx.createLinearGradient(0, y, 0, y + hh);
+        core.addColorStop(0, `rgba(255,150,120,${0.9 * k})`); core.addColorStop(0.45, `rgba(255,46,58,${0.85 * k})`); core.addColorStop(1, `rgba(190,20,36,${0.6 * k})`);
+        ctx.fillStyle = core; ctx.fillRect(x, y, ww, hh);
+        ctx.fillStyle = `rgba(255,236,214,${0.85 * k})`; ctx.fillRect(x + ww * 0.28, y + hh * 0.22, ww * 0.44, hh * 0.3);
+      } else if (mode === 'h') {
+        ctx.fillStyle = '#b4b4b4'; ctx.fillRect(x, y, ww, hh);
+        ctx.fillStyle = '#8a8a8a'; ctx.fillRect(x + ww / 2 - 1, y, 2, hh);
+      } else {
+        ctx.fillStyle = '#262626'; ctx.fillRect(x, y, ww, hh);
+      }
+    }
+    if (mode === 'g') { ctx.fillStyle = 'rgba(255,80,70,0.5)'; ctx.fillRect(8, H / 2 - 2, W - 16, 4); }
+    if (mode === 'c') { ctx.fillStyle = 'rgba(255,150,140,0.35)'; ctx.fillRect(8, H / 2 - 1.5, W - 16, 3); }
+  };
+  return lensSurface(W, H, draw, 2.0);
+}
+
+// Round tail lamp: concentric LED rings mapped onto a cylinder cap.
+function bakeTailRoundMaps() {
+  const S = 128, C = S / 2;
+  const rings = [[49, 7], [34, 5], [18, 5]];
+  const draw = (ctx, mode) => {
+    if (mode === 'c') {
+      const bg = ctx.createRadialGradient(C, C, 4, C, C, 62);
+      bg.addColorStop(0, '#25161a'); bg.addColorStop(0.8, '#120a0c'); bg.addColorStop(1, '#070506');
+      ctx.fillStyle = bg; ctx.fillRect(0, 0, S, S);
+      ctx.strokeStyle = 'rgba(200,205,215,0.45)'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(C, C, 58, 0, Math.PI * 2); ctx.stroke();
+    } else if (mode === 'g') {
+      ctx.fillStyle = '#000'; ctx.fillRect(0, 0, S, S);
+    } else if (mode === 'h') {
+      ctx.fillStyle = '#565656'; ctx.fillRect(0, 0, S, S);
+      ctx.strokeStyle = '#7a7a7a'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(C, C, 58, 0, Math.PI * 2); ctx.stroke();
+    } else {
+      ctx.fillStyle = '#7a7a7a'; ctx.fillRect(0, 0, S, S);
+    }
+    for (const [r, lw] of rings) {
+      if (mode === 'c') { ctx.strokeStyle = '#e0443e'; ctx.lineWidth = lw; ctx.beginPath(); ctx.arc(C, C, r, 0, Math.PI * 2); ctx.stroke(); }
+      else if (mode === 'g') { ctx.strokeStyle = '#ff3a44'; ctx.lineWidth = lw; ctx.beginPath(); ctx.arc(C, C, r, 0, Math.PI * 2); ctx.stroke(); }
+      else if (mode === 'h') { ctx.strokeStyle = '#b8b8b8'; ctx.lineWidth = lw; ctx.beginPath(); ctx.arc(C, C, r, 0, Math.PI * 2); ctx.stroke(); }
+      else { ctx.strokeStyle = '#262626'; ctx.lineWidth = lw; ctx.beginPath(); ctx.arc(C, C, r, 0, Math.PI * 2); ctx.stroke(); }
+    }
+    if (mode === 'g') {
+      ctx.strokeStyle = 'rgba(255,214,180,0.8)'; ctx.lineWidth = 3;
+      for (const [r] of rings) { ctx.beginPath(); ctx.arc(C, C, r, 0, Math.PI * 2); ctx.stroke(); }
+    }
+  };
+  return lensSurface(S, S, draw, 2.0);
+}
+
+// Door roundel: a worn white number disc with an accent ring, one per driver.
+// Cached and shared like the vehicle maps; the car model keeps the material fresh.
+const roundelTextures = new Map();
+export function makeDoorRoundel(number, accent = '#ff7a2a', accent2 = '#ffd35a') {
+  const key = `${number}|${accent}|${accent2}`;
+  const cached = roundelTextures.get(key);
+  if (cached) return cached;
+  const S = 256;
+  const tex = makeCanvasTexture(S, S, (ctx, w, h) => {
+    const c = w / 2;
+    const rand = mulberry32(hashString(String(number) + accent) & 0xffff);
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#ebe6d8';
+    ctx.beginPath(); ctx.arc(c, c, 112, 0, Math.PI * 2); ctx.fill();
+    // road film and small stains on the vinyl
+    for (let i = 0; i < 70; i++) {
+      ctx.fillStyle = rand() < 0.55 ? 'rgba(60,55,48,0.10)' : 'rgba(255,255,255,0.12)';
+      const a = rand() * 6.28, r = rand() * 104;
+      ctx.beginPath();
+      ctx.ellipse(c + Math.cos(a) * r, c + Math.sin(a) * r, 2 + rand() * 9, 1 + rand() * 4, rand() * 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.lineWidth = 16; ctx.strokeStyle = '#14161c';
+    ctx.beginPath(); ctx.arc(c, c, 112, 0, Math.PI * 2); ctx.stroke();
+    ctx.lineWidth = 5; ctx.strokeStyle = accent;
+    ctx.beginPath(); ctx.arc(c, c, 98, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = '#101218'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.font = '400 142px "Bebas Neue", "Arial Narrow", Impact, sans-serif';
+    ctx.fillText(String(number), c, c - 10);
+    ctx.fillStyle = accent2;
+    ctx.fillRect(c - 32, c + 54, 64, 7);
+    // chipped vinyl along the rim
+    ctx.globalCompositeOperation = 'destination-out';
+    for (let i = 0; i < 26; i++) {
+      const a = rand() * 6.28, r = 104 + rand() * 10;
+      ctx.beginPath();
+      ctx.ellipse(c + Math.cos(a) * r, c + Math.sin(a) * r, 2 + rand() * 6, 1 + rand() * 3, rand() * 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalCompositeOperation = 'source-over';
+  }, { clampS: true, clampT: true, aniso: 8 });
+  tex.userData.shared = true;
+  roundelTextures.set(key, tex);
+  return tex;
+}
+
+// Shared vehicle texture sets, baked once per page load and reused by every car and
+// drone. No scene disposes them, so each texture carries userData.shared.
+let vehicleTextures = null;
+export function getVehicleTextures() {
+  if (vehicleTextures) return vehicleTextures;
+  const t = {
+    paint: bakePaintMaps(),
+    carbon: bakeCarbonMaps(),
+    glass: bakeGlassMaps(),
+    metal: bakeMetalMaps(),
+    rim: bakeRimMaps(),
+    rubber: bakeRubberMaps(),
+    tread: bakeTreadMaps(),
+    sidewall: bakeSidewallMaps(),
+    grime: bakeGrimeMaps(),
+    exhaust: bakeExhaustMaps(),
+    headLens: bakeHeadLensMaps(),
+    tailLens: bakeTailLensMaps(),
+    tailRound: bakeTailRoundMaps(),
+  };
+  // World-UV materials measure UVs in metres, so repeat is tiles per metre.
+  setRepeat(t.paint, 0.55);
+  setRepeat(t.carbon, 3.0);
+  setRepeat(t.metal, 1.6);
+  setRepeat(t.rubber, 2.2);
+  setRepeat(t.grime, 1.1);
+  const share = (o) => {
+    for (const v of Object.values(o)) {
+      if (v && v.isTexture) v.userData.shared = true;
+      else if (v && typeof v === 'object') share(v);
+    }
+  };
+  share(t);
+  vehicleTextures = t;
+  return t;
+}
+
+// ---------------------------------------------------------------------------
+// Showroom stage: grid floor, brushed turntable, base drum and light pillars
+// ---------------------------------------------------------------------------
+
+export function createShowroomTextures() {
+  // Polished epoxy floor with a worn neon grid: 8 cells per tile, pink line every 4 cells.
+  const FS = 1024, CELL = 128;
+  const fCloud = fbmField(FS, FS, 7801, [[3, 3, 0.55], [8, 8, 0.3], [19, 19, 0.15]]);
+  const fAbr = fbmField(FS, FS, 7802, [[22, 22, 0.6], [55, 55, 0.4]]);
+  const fDust = fbmField(FS, FS, 7803, [[5, 5, 0.55], [13, 13, 0.45]]);
+  const fGrain = noiseField(FS, FS, 320, 320, 7804);
+  const floor = bakeSurface(FS, FS, (x, y, u, v, i, px) => {
+    const gx = x % CELL, gy = y % CELL;
+    const e = Math.min(gx, CELL - gx, gy, CELL - gy);
+    const thin = 1 - sstep(1.2, 2.6, e);
+    const tx = x % (CELL * 4), ty = y % (CELL * 4);
+    const et = Math.min(tx, CELL * 4 - tx, ty, CELL * 4 - ty);
+    const thick = 1 - sstep(2.4, 4.4, et);
+    const seam = 1 - sstep(0.0, 3.2, e);
+    const dil = (fAbr[i] - 0.5) * 0.02 + (fGrain[i] - 0.5) * 0.012;
+    let r = 0.045 + fCloud[i] * 0.035 + dil, g = 0.048 + fCloud[i] * 0.036 + dil, b = 0.078 + fCloud[i] * 0.05 + dil * 1.3;
+    const dustF = sstep(0.56, 0.9, fDust[i] * 0.7 + fAbr[i] * 0.3);
+    r = mixNum(r, 0.11, dustF * 0.35); g = mixNum(g, 0.115, dustF * 0.35); b = mixNum(b, 0.15, dustF * 0.35);
+    if (thin > 0.01) { r = mixNum(r, 0.2, thin * 0.85); g = mixNum(g, 0.74, thin * 0.85); b = mixNum(b, 0.95, thin * 0.85); }
+    if (thick > 0.01) { r = mixNum(r, 0.98, thick * 0.85); g = mixNum(g, 0.22, thick * 0.85); b = mixNum(b, 0.62, thick * 0.85); }
+    const dark = 1 - seam * 0.72;
+    px.r = clamp01(r * dark) * 255; px.g = clamp01(g * dark) * 255; px.b = clamp01(b * dark) * 255;
+    px.h = 0.5 - seam * 0.42 + (thin + thick) * 0.08 + (fGrain[i] - 0.5) * 0.1 + (fAbr[i] - 0.5) * 0.12;
+    px.rough = clamp01(0.2 + dustF * 0.34 + (fCloud[i] - 0.5) * 0.14 + (fAbr[i] - 0.5) * 0.12 + seam * 0.3 + (thin + thick) * 0.2);
+  }, { normalStrength: 1.1 });
+  setRepeat(floor, 14);
+
+  // Turntable top: circular brushed deck with lathe rings, scuff arcs and a rubber edge.
+  const TS = 512;
+  const tCloud = fbmField(TS, TS, 7901, [[3, 3, 0.55], [9, 9, 0.3], [22, 22, 0.15]]);
+  const tScuff = fbmField(TS, TS, 7902, [[6, 6, 0.55], [16, 16, 0.45]]);
+  const tGrain = noiseField(TS, TS, 130, 130, 7903);
+  const tStreak = randField(540, 7904);
+  const turntableTop = bakeSurface(TS, TS, (x, y, u, v, i, px) => {
+    const { rad, rings, streak } = discBrush(u, v, tStreak, { count: 540, ringCount: 46, wobble: 0.5, lobes: 2, twist: 40 });
+    const band = sstep(0.45, 0.6, rad) * (1 - sstep(0.9, 0.97, rad));
+    const scuff = band * sstep(0.62, 0.86, tScuff[i]);
+    const rim = 1 - sstep(0.885, 0.9, Math.abs(rad - 0.91));
+    const edge = sstep(0.955, 0.975, rad);
+    const tone = 0.052 + (tCloud[i] - 0.5) * 0.028 + (rings - 0.5) * 0.024 + (streak - 0.5) * 0.032 + scuff * 0.045 + rim * 0.06 - edge * 0.03;
+    const c = clamp01(tone) * 255;
+    px.r = c * 0.94; px.g = c * 0.97; px.b = c * 1.08;
+    px.h = 0.5 + (rings - 0.5) * 0.13 + (streak - 0.5) * 0.08 + (tGrain[i] - 0.5) * 0.06 + rim * 0.14 - edge * 0.1;
+    px.rough = clamp01(0.3 + (streak - 0.5) * 0.2 + (rings - 0.5) * 0.06 + scuff * 0.3 + (tCloud[i] - 0.5) * 0.14 - rim * 0.08 + edge * 0.5);
+  }, { normalStrength: 1.3 });
+
+  // Turntable base drum side: eight bolted panels with grime rising from the floor.
+  const BW = 512, BH = 64, PW = BW / 8;
+  const bCloud = fbmField(BW, BH, 7951, [[4, 2, 0.6], [9, 3, 0.4]]);
+  const bGrain = noiseField(BW, BH, 160, 20, 7952);
+  const bStreak = noiseField(BW, BH, 70, 3, 7953);
+  const turntableBase = bakeSurface(BW, BH, (x, y, u, v, i, px) => {
+    const lx = x % PW;
+    const seamX = 1 - sstep(0.6, 2.4, Math.min(lx, PW - lx));
+    const topBand = 1 - sstep(3.5, 5.5, y);
+    const botBand = 1 - sstep(3.5, 5.5, BH - 1 - y);
+    const bx = lx < PW / 2 ? lx - 10 : lx - (PW - 10);
+    const by = y < BH / 2 ? y - 13 : y - (BH - 14);
+    const bd = Math.sqrt(bx * bx + by * by);
+    const bolt = bd < 4.2 ? 1 - bd / 4.2 : 0;
+    const boltRing = Math.max(0, 1 - Math.abs(bd - 5.2) / 1.1);
+    const grime = sstep(0.55, 0.98, v) * (0.45 + 0.55 * bCloud[i]);
+    const tone = 0.085 + (bCloud[i] - 0.5) * 0.03 + (bStreak[i] - 0.5) * 0.02 + (bGrain[i] - 0.5) * 0.012 + (topBand + botBand) * 0.05;
+    let r = tone, g = tone * 1.02, b = tone * 1.14;
+    r = mixNum(r, 0.12, grime * 0.5); g = mixNum(g, 0.1, grime * 0.5); b = mixNum(b, 0.08, grime * 0.5);
+    const sh = 1 - seamX * 0.55 - boltRing * 0.3;
+    r = r * sh + bolt * 0.1; g = g * sh + bolt * 0.1; b = b * sh + bolt * 0.11;
+    px.r = clamp01(r) * 255; px.g = clamp01(g) * 255; px.b = clamp01(b) * 255;
+    px.h = 0.5 - seamX * 0.42 + bolt * 0.4 - boltRing * 0.15 + (bGrain[i] - 0.5) * 0.08;
+    px.rough = clamp01(0.32 + (bStreak[i] - 0.5) * 0.16 + (bCloud[i] - 0.5) * 0.2 + grime * 0.45 + seamX * 0.2 - bolt * 0.15);
+  }, { normalStrength: 2.2 });
+
+  // Light pillars: tall dark metal panels with bolts, brushed streaks and drip streaks.
+  const PS = 256;
+  const pCloud = fbmField(PS, PS, 7971, [[3, 3, 0.55], [9, 9, 0.3], [22, 22, 0.15]]);
+  const pStreak = noiseField(PS, PS, 4, 70, 7972);
+  const pDrip = noiseField(PS, PS, 40, 3, 7973);
+  const pGrain = noiseField(PS, PS, 130, 130, 7974);
+  const pillar = bakeSurface(PS, PS, (x, y, u, v, i, px) => {
+    const lx = x % 128, ly = y % 128;
+    const ex = Math.min(lx, 128 - lx), ey = Math.min(ly, 128 - ly);
+    const seam = 1 - sstep(0.8, 2.6, Math.min(ex, ey));
+    const bx = lx < 64 ? lx - 12 : lx - 116, by = ly < 64 ? ly - 14 : ly - 114;
+    const bd = Math.sqrt(bx * bx + by * by);
+    const bolt = bd < 4 ? 1 - bd / 4 : 0;
+    const boltRing = Math.max(0, 1 - Math.abs(bd - 5) / 1.2);
+    const drip = sstep(0.9, 0.99, ridge(pDrip, i)) * 0.5;
+    const tone = 0.09 + (pCloud[i] - 0.5) * 0.035 + (pStreak[i] - 0.5) * 0.03 + (pGrain[i] - 0.5) * 0.012;
+    let r = tone, g = tone * 1.02, b = tone * 1.16;
+    r *= 1 - drip * 0.35; g *= 1 - drip * 0.35; b *= 1 - drip * 0.3;
+    const sh = 1 - seam * 0.55 - boltRing * 0.3;
+    r = r * sh + bolt * 0.1; g = g * sh + bolt * 0.1; b = b * sh + bolt * 0.12;
+    px.r = clamp01(r) * 255; px.g = clamp01(g) * 255; px.b = clamp01(b) * 255;
+    px.h = 0.5 - seam * 0.42 + bolt * 0.4 - boltRing * 0.15 + (pGrain[i] - 0.5) * 0.08;
+    px.rough = clamp01(0.3 + (pStreak[i] - 0.5) * 0.18 + (pCloud[i] - 0.5) * 0.22 + drip * 0.25 + seam * 0.22 - bolt * 0.15);
+  }, { normalStrength: 2.0 });
+  setRepeat(pillar, 1, 2);
+
+  return { floor, turntableTop, turntableBase, pillar };
 }
 
 export function makeParticleTexture() {

@@ -9,7 +9,7 @@ import {
 } from './data.js';
 import { buildRaceScene } from './world.js';
 import { frameBasis } from './track.js';
-import { createCarModel, createDroneModel, animateCarWheels, setCarFlames } from './carModel.js';
+import { createCarModel, createDroneModel, animateCarWheels, setCarFlames, disposeModelGroup } from './carModel.js';
 import { Effects } from './effects.js';
 
 const UP = new THREE.Vector3(0, 1, 0);
@@ -2130,6 +2130,17 @@ export class Race {
     for (const m of this.mines) this.scene.remove(m.mesh);
     this.missiles = [];
     this.mines = [];
+    for (const r of this.racers || []) {
+      this.scene.remove(r.carModel.group);
+      disposeModelGroup(r.carModel.group);
+    }
+    for (const d of this.drones || []) {
+      this.scene.remove(d.model.group);
+      disposeModelGroup(d.model.group);
+    }
+    this.racers = [];
+    this.aiRacers = [];
+    this.drones = [];
     this.effects?.dispose();
     this._disposeProjectileArt();
     this.world?.dispose();

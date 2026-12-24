@@ -2,8 +2,8 @@
 // circuit select, briefing and shop screens. The hero car rotates on a lit turntable.
 
 import * as THREE from 'three';
-import { createCarModel } from './carModel.js';
-import { makeCanvasTexture, mulberry32 } from './worldArt.js';
+import { createCarModel, disposeModelGroup } from './carModel.js';
+import { makeCanvasTexture, mulberry32, createShowroomTextures } from './worldArt.js';
 
 function makeSunTexture() {
   return makeCanvasTexture(512, 512, (ctx, w, h) => {
@@ -47,21 +47,6 @@ function makeSunTexture() {
   }, { clampS: true, clampT: true });
 }
 
-function disposeObject(obj) {
-  obj.traverse((o) => {
-    if (o.geometry) o.geometry.dispose();
-    if (o.material) {
-      const list = Array.isArray(o.material) ? o.material : [o.material];
-      list.forEach((m) => {
-        for (const k of ['map', 'emissiveMap', 'alphaMap']) {
-          if (m[k] && m[k].isTexture) m[k].dispose();
-        }
-        m.dispose();
-      });
-    }
-  });
-}
-
 export class Showroom {
   constructor(envMap) {
     this.envMap = envMap;
@@ -69,7 +54,7 @@ export class Showroom {
     this.scene.background = new THREE.Color('#04040b');
     this.scene.fog = new THREE.FogExp2('#06050f', 0.016);
     this.scene.environment = envMap;
-    this.scene.environmentIntensity = 0.55;
+    this.scene.environmentIntensity = 0.62;
 
     this.camera = new THREE.PerspectiveCamera(35, 16 / 9, 0.1, 120);
     this.layout = 'title';
@@ -90,24 +75,15 @@ export class Showroom {
   buildStage() {
     const scene = this.scene;
 
-    // Floor with a glowing synth grid.
-    const gridTex = makeCanvasTexture(512, 512, (ctx, w, h) => {
-      ctx.fillStyle = '#06050e';
-      ctx.fillRect(0, 0, w, h);
-      ctx.strokeStyle = 'rgba(70,205,255,0.5)';
-      ctx.lineWidth = 2;
-      for (let x = 0; x <= w; x += 64) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
-      for (let y = 0; y <= h; y += 64) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
-      ctx.strokeStyle = 'rgba(255,70,180,0.36)';
-      ctx.lineWidth = 5;
-      for (let i = 0; i <= w; i += 256) {
-        ctx.beginPath(); ctx.moveTo(0, i); ctx.lineTo(w, i); ctx.stroke();
-        ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, h); ctx.stroke();
-      }
-    }, { repeat: [14, 14] });
+    // Baked stage surfaces: polished grid floor, brushed turntable, bolted base and pillars.
+    const stage = createShowroomTextures();
+    const stageMat = (surf, { normal = 0.9, ...opts }) => new THREE.MeshStandardMaterial({
+      map: surf.map, normalMap: surf.normalMap, roughnessMap: surf.roughnessMap, roughness: 1.0,
+      normalScale: new THREE.Vector2(normal, normal), ...opts,
+    });
     const floor = new THREE.Mesh(
       new THREE.PlaneGeometry(120, 120),
-      new THREE.MeshStandardMaterial({ map: gridTex, roughness: 0.42, metalness: 0.55, envMapIntensity: 0.5, color: '#6a7088' }),
+      stageMat(stage.floor, { metalness: 0.42, envMapIntensity: 0.85 }),
     );
     floor.rotation.x = -Math.PI / 2;
     floor.position.y = -0.02;
@@ -122,13 +98,14 @@ export class Showroom {
     scene.add(sun);
     this.sun = sun;
 
-    // Turntable.
-    const darkMetal = new THREE.MeshStandardMaterial({ color: '#0e1018', roughness: 0.3, metalness: 0.85, envMapIntensity: 1.1 });
-    const topMetal = new THREE.MeshStandardMaterial({ color: '#151823', roughness: 0.24, metalness: 0.9, envMapIntensity: 1.2 });
-    const base = new THREE.Mesh(new THREE.CylinderGeometry(4.55, 4.9, 0.3, 64), darkMetal);
+    // Turntable: brushed circular deck, bolted drum side and dark cap faces.
+    const ttSide = stageMat(stage.turntableBase, { metalness: 0.68, envMapIntensity: 0.9, normal: 1.0 });
+    const ttTop = stageMat(stage.turntableTop, { metalness: 0.62, envMapIntensity: 1.0, normal: 0.55 });
+    const ttCap = new THREE.MeshStandardMaterial({ color: '#0b0d13', roughness: 0.5, metalness: 0.8, envMapIntensity: 0.5 });
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(4.55, 4.9, 0.3, 64), [ttSide, ttCap, ttCap]);
     base.position.y = -0.15;
     scene.add(base);
-    const top = new THREE.Mesh(new THREE.CylinderGeometry(4.25, 4.3, 0.08, 64), topMetal);
+    const top = new THREE.Mesh(new THREE.CylinderGeometry(4.25, 4.3, 0.08, 64), [ttSide, ttTop, ttCap]);
     top.position.y = -0.02;
     scene.add(top);
 
@@ -172,7 +149,7 @@ export class Showroom {
     const barMatCyan = new THREE.MeshBasicMaterial({ color: new THREE.Color('#2ae7ff').multiplyScalar(1.6) });
     const barMatPink = new THREE.MeshBasicMaterial({ color: new THREE.Color('#ff3d9a').multiplyScalar(1.6) });
     const barMatWarm = new THREE.MeshBasicMaterial({ color: new THREE.Color('#ffb03a').multiplyScalar(1.5) });
-    const pillarMat = new THREE.MeshStandardMaterial({ color: '#0a0c14', roughness: 0.4, metalness: 0.7, envMapIntensity: 0.6 });
+    const pillarMat = stageMat(stage.pillar, { metalness: 0.65, envMapIntensity: 0.7, normal: 0.8 });
     const bars = [
       [-14.5, 4.5, -17.5, 0.32, 9.0, 0.32, barMatCyan],
       [-12.6, 3.6, -18.5, 0.18, 7.2, 0.18, barMatPink],
@@ -276,7 +253,7 @@ export class Showroom {
   setDriver(driver) {
     if (this.car) {
       this.scene.remove(this.car.group);
-      disposeObject(this.car.group);
+      disposeModelGroup(this.car.group);
       this.car = null;
     }
     this.driver = driver;
