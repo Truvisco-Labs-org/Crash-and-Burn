@@ -4,6 +4,8 @@
 import * as THREE from 'three';
 import { createCarModel, disposeModelGroup } from './carModel.js';
 import { makeCanvasTexture, mulberry32, createShowroomTextures } from './worldArt.js';
+import { patchPlanarReflection } from './gfx/materials.js';
+import { makeVolumetricShaft, resizeShadowMap } from './world.js';
 
 function makeSunTexture() {
   return makeCanvasTexture(512, 512, (ctx, w, h) => {
@@ -91,9 +93,12 @@ export function createCarEnvMap(renderer) {
 }
 
 export class Showroom {
-  constructor(envMap, carEnv = null) {
+  constructor(envMap, carEnv = null, opts = {}) {
     this.envMap = envMap;
     this.carEnv = carEnv;
+    this.reflectionUniforms = opts.reflectionUniforms || null;
+    this.highQuality = opts.highQuality !== false;
+    this.reflectionHide = [];
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color('#04040b');
     this.scene.fog = new THREE.FogExp2('#06050f', 0.016);
@@ -114,6 +119,7 @@ export class Showroom {
     this.buildStage();
     this.buildLights();
     this.setLayout('title');
+    this.setQuality(this.highQuality);
   }
 
   buildStage() {
@@ -125,13 +131,21 @@ export class Showroom {
       map: surf.map, normalMap: surf.normalMap, roughnessMap: surf.roughnessMap, roughness: 1.0,
       normalScale: new THREE.Vector2(normal, normal), ...opts,
     });
-    const floor = new THREE.Mesh(
-      new THREE.PlaneGeometry(120, 120),
-      stageMat(stage.floor, { metalness: 0.42, envMapIntensity: 0.85 }),
-    );
+    const floorMat = stageMat(stage.floor, { metalness: 0.42, envMapIntensity: 0.85 });
+    // Polished epoxy mirror: planar reflection of the car, sun sprite and neon rings.
+    if (this.reflectionUniforms) {
+      patchPlanarReflection(floorMat, this.reflectionUniforms, {
+        strength: 0.5, wetMin: 0.62, wetLo: 0.12, wetHi: 0.55, fresnel: 0.5,
+        distortion: 0.02, ripple: 0.003, glossScale: 0.95,
+      });
+    }
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(120, 120), floorMat);
     floor.rotation.x = -Math.PI / 2;
     floor.position.y = -0.02;
+    floor.receiveShadow = true;
     scene.add(floor);
+    this.floor = floor;
+    this.reflectionHide = [floor];
 
     // Backdrop sun sprite.
     const sunMat = new THREE.SpriteMaterial({ map: makeSunTexture(), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false });
@@ -148,9 +162,12 @@ export class Showroom {
     const ttCap = new THREE.MeshStandardMaterial({ color: '#0b0d13', roughness: 0.5, metalness: 0.8, envMapIntensity: 0.5 });
     const base = new THREE.Mesh(new THREE.CylinderGeometry(4.55, 4.9, 0.3, 64), [ttSide, ttCap, ttCap]);
     base.position.y = -0.15;
+    base.castShadow = true;
+    base.receiveShadow = true;
     scene.add(base);
     const top = new THREE.Mesh(new THREE.CylinderGeometry(4.25, 4.3, 0.08, 64), [ttSide, ttTop, ttCap]);
     top.position.y = -0.02;
+    top.receiveShadow = true;
     scene.add(top);
 
     // Neon rings.
@@ -247,6 +264,11 @@ export class Showroom {
     const haze = new THREE.Mesh(new THREE.PlaneGeometry(34, 16), hazeMat);
     haze.position.set(-4, 3.2, -14.5);
     scene.add(haze);
+
+    // Volumetric key-light shaft falling onto the turntable.
+    this.shaft = makeVolumetricShaft('#bcd4ff', { height: 8.6, radiusTop: 0.28, radiusBottom: 3.1, opacity: 0.12 });
+    this.shaft.position.set(-0.6, 8.4, 1.0);
+    scene.add(this.shaft);
   }
 
   buildLights() {
@@ -257,6 +279,14 @@ export class Showroom {
     this.keyLight = new THREE.SpotLight('#26e3ff', 70, 40, 0.62, 0.55, 1.4);
     this.keyLight.position.set(5.5, 7.0, 6.0);
     this.keyLight.target.position.set(0, 0.9, 0);
+    this.keyLight.castShadow = true;
+    this.keyLight.shadow.mapSize.set(1024, 1024);
+    this.keyLight.shadow.camera.near = 1;
+    this.keyLight.shadow.camera.far = 26;
+    this.keyLight.shadow.bias = -0.0008;
+    this.keyLight.shadow.normalBias = 0.02;
+    this.keyLight.shadow.radius = 6;
+    this.keyLight.shadow.blurSamples = 10;
     scene.add(this.keyLight, this.keyLight.target);
 
     this.rimLight = new THREE.SpotLight('#ff7a2a', 56, 40, 0.7, 0.6, 1.4);
@@ -267,11 +297,29 @@ export class Showroom {
     this.topLight = new THREE.SpotLight('#fff2e0', 44, 40, 0.55, 0.7, 1.5);
     this.topLight.position.set(-1.5, 8.5, 2.5);
     this.topLight.target.position.set(0, 0.8, 0);
+    this.topLight.castShadow = true;
+    this.topLight.shadow.mapSize.set(1024, 1024);
+    this.topLight.shadow.camera.near = 1;
+    this.topLight.shadow.camera.far = 26;
+    this.topLight.shadow.bias = -0.0006;
+    this.topLight.shadow.normalBias = 0.02;
+    this.topLight.shadow.radius = 7;
+    this.topLight.shadow.blurSamples = 10;
     scene.add(this.topLight, this.topLight.target);
 
     this.fillLight = new THREE.PointLight('#ff4d9a', 4.5, 20, 2);
     this.fillLight.position.set(3.8, 1.0, 4.2);
     scene.add(this.fillLight);
+  }
+
+  // Quality switch: the soft showroom shadows stay on in both modes, with a
+  // smaller shadow map in performance mode; the post pipeline itself is bypassed
+  // by main.js.
+  setQuality(high) {
+    this.highQuality = Boolean(high);
+    for (const light of [this.keyLight, this.topLight]) {
+      if (light) resizeShadowMap(light, high ? 1024 : 512);
+    }
   }
 
   setLayout(layout) {
@@ -318,6 +366,7 @@ export class Showroom {
     this.rimLight.color.copy(accent2).lerp(new THREE.Color('#ff5a2a'), 0.3);
     this.fillLight.color.copy(accent);
     this.fillLight.intensity = 4.5;
+    if (this.shaft) this.shaft.material.uniforms.uColor.value.copy(accent).lerp(new THREE.Color('#ffffff'), 0.62);
   }
 
   resize(aspect) {
@@ -345,5 +394,7 @@ export class Showroom {
     this.dust.position.y = Math.sin(time * 0.2) * 0.15;
     this.fillLight.intensity = 4.5 + 1.1 * Math.sin(time * 2.2);
     this.rimLight.intensity = 56 + 7 * Math.sin(time * 1.4 + 0.5);
+    if (this.shaft) this.shaft.material.uniforms.uTime.value = time;
+    if (this.reflectionUniforms) this.reflectionUniforms.uReflectionTime.value = time;
   }
 }

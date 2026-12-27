@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "sideEffects": [
+    "**/*.css"
+  ],
   "description": "A browser-based 3D combat racing game inspired by Crash 'N' Burn (1993).",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5173",

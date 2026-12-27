@@ -182,7 +182,18 @@ async function driveRace(page, { style = 'racer', maxMs = 110000, tag = 'race', 
   const releaseAll = async () => { for (const k of [...held]) await setKey(k, false); };
 
   await page.waitForFunction(() => ['racing', 'finishing', 'wrecked', 'ended'].includes(window.__cnb.state.race?.phase), null, { timeout: 15000 });
+  // At a standstill, steering must not slide the car sideways (short tap of D before setting off).
+  let still = null;
+  if (style === 'racer' && await page.evaluate(() => window.__cnb.state.race.phase === 'racing')) {
+    const before = await page.evaluate(() => { const p = window.__cnb.state.race.player; return { d: p.d, s: p.s }; });
+    await setKey('KeyD', true);
+    await sleep(300);
+    const after = await page.evaluate(() => { const p = window.__cnb.state.race.player; return { d: p.d, lv: p.lateralVel, speed: p.speed }; });
+    await setKey('KeyD', false);
+    still = { dd: Math.abs(after.d - before.d), lv: Math.abs(after.lv), speed: after.speed };
+  }
   const t0 = Date.now();
+  let droneLockTicks = 0;
   let laneKey = null;
   let laneUntil = 0;
   let laneTarget = 0;
@@ -278,6 +289,7 @@ async function driveRace(page, { style = 'racer', maxMs = 110000, tag = 'race', 
     if (s.phase === 'racing') {
       maxD = Math.max(maxD, s.d); minD = Math.min(minD, s.d); maxHW = s.hw;
       lastArmor = s.armor;
+      if (s.lock && s.lock.drone) droneLockTicks++;
       if (s.cameraMode === 'chase' && rightDots.length < 200) rightDots.push(s.rightDot);
     }
     if (s.wreckPose && s.wreckPose.age >= 0.35) addPose(wreckPoseTrack, s.wreckPose);
@@ -408,7 +420,7 @@ async function driveRace(page, { style = 'racer', maxMs = 110000, tag = 'race', 
   if (DIAG) console.log(`  [diag end] pitCount=${pitCount} timeInPit=${(timeInPit / 1000).toFixed(1)}s lapTimes=${JSON.stringify(meta.lapTimes)} racers=${JSON.stringify(meta.racers)}\n  playerArmor=${JSON.stringify(meta.playerArmor)}`);
   const rightDot = rightDots.length ? rightDots.reduce((a, b) => a + b, 0) / rightDots.length : 0;
   mergeRivalWreck(rivalWreckTrack);
-  return { ...s, elapsed: (Date.now() - t0) / 1000, maxSpeed, sawPit, pitCount, timeInPit: timeInPit / 1000, lapTimes: meta.lapTimes, racers: meta.racers, banners: meta.banners, tickers: meta.tickers, steer: steerTally, maxD, minD, hw: maxHW, rightDot, lastArmor,
+  return { ...s, elapsed: (Date.now() - t0) / 1000, maxSpeed, sawPit, pitCount, timeInPit: timeInPit / 1000, lapTimes: meta.lapTimes, racers: meta.racers, banners: meta.banners, tickers: meta.tickers, steer: steerTally, still, droneLockTicks, maxD, minD, hw: maxHW, rightDot, lastArmor,
     wreckPose: trackResult(wreckPoseTrack) };
 }
 
@@ -513,14 +525,160 @@ if (!LATE && !ONLY6) {
   await sleep(500);
   check('C switches back to chase camera', await page.evaluate(() => window.__cnb.state.race.cameraMode === 'chase'));
 
+  // Rendering techniques: static batching on a trim sheet + sign atlas, baked vertex AO,
+  // quantized attributes, LOD proxies, billboard impostors, software occlusion culling.
+  const tech = await page.evaluate(() => {
+    const r = window.__cnb.state.race;
+    const w = r.world;
+    const batches = w.scene.getObjectByName('static-batches');
+    const chunks = batches ? batches.children : [];
+    const withColor = chunks.find((m) => m.geometry.attributes.color && m.name.startsWith('batch-steel')) || chunks.find((m) => m.geometry.attributes.color);
+    const cg = withColor ? withColor.geometry : null;
+    const dist = (m) => r.camera.position.distanceTo(m.group.position);
+    const countMeshes = (root) => { let n = 0; root.traverse((o) => { if (o.isMesh) n++; }); return n; };
+    const tiers = r.racers.map((x) => ({
+      id: x.driver.id, player: x.isPlayer, tier: x.carModel.lodTier, dist: dist(x.carModel),
+      hasLow: Boolean(x.carModel.low), hasImpostor: Boolean(x.carModel.impostor), lowMeshes: countMeshes(x.carModel.low),
+      bodyMeshes: x.carModel.batchStats.bodyAfter, bodyParts: x.carModel.batchStats.bodyBefore,
+    }));
+    const roadMat = w.scene.getObjectByName('road-asphalt')?.material;
+    return {
+      stats: w.stats,
+      batches: chunks.length,
+      culling: { ...w.state.culling },
+      tiers,
+      tierOk: tiers.every((t) => t.tier === r.lodTierFor(t.dist, t.player, t.hasImpostor)),
+      tierFn: { near: r.lodTierFor(10), mid: r.lodTierFor(60), far: r.lodTierFor(200), noImp: r.lodTierFor(200, false, false), player: r.lodTierFor(500, true) },
+      atlas: r.impostorAtlas ? { w: r.impostorAtlas.width, h: r.impostorAtlas.height, tiles: r.impostorAtlas.tiles.size, material: r.impostorAtlas.material.name } : null,
+      normals: cg?.attributes.normal?.array?.constructor?.name || null,
+      uvs: cg?.attributes.uv?.array?.constructor?.name || null,
+      colors: cg?.attributes.color?.array?.constructor?.name || null,
+      signMeshes: (() => { let n = 0; r.scene.traverse((o) => { if (o.isMesh && o.material && o.material.name === 'sign-atlas') n++; }); return n; })(),
+      patchKey: roadMat?.userData?.cnbPatchKey || null,
+      uv: (() => {
+        let bad = 0, signSpan = 0, trimSpan = 0;
+        for (const m of chunks) {
+          const uv = m.geometry.attributes.uv;
+          let u0 = 1, u1 = 0, v0 = 1, v1 = 0;
+          for (let i = 0; i < uv.count; i++) {
+            const u = uv.getX(i), v = uv.getY(i);
+            if (u < u0) u0 = u; if (u > u1) u1 = u; if (v < v0) v0 = v; if (v > v1) v1 = v;
+          }
+          if (!(Math.min(u1 - u0, v1 - v0) > 0.02)) bad++;
+          if (m.name.startsWith('batch-sign')) signSpan = Math.max(signSpan, u1 - u0);
+          else trimSpan = Math.max(trimSpan, u1 - u0);
+        }
+        return { chunks: chunks.length, bad, signSpan, trimSpan };
+      })(),
+      impostors: r.racers.every((x) => x.carModel.impostor && x.carModel.impostor.parent === x.carModel.group && x.carModel.impostor.material && x.carModel.impostor.material.map && x.carModel.impostor.geometry.attributes.uv.count === 4),
+      rendererState: (() => {
+        const rn = window.__cnb.renderer;
+        const vp = { x: 0, y: 0, z: 0, w: 0, copy(v) { this.x = v.x; this.y = v.y; this.z = v.z; this.w = v.w; return this; } };
+        rn.getViewport(vp);
+        return { target: rn.getRenderTarget() === null, scissorTest: rn.getScissorTest(), vpW: vp.z, vpH: vp.w };
+      })(),
+      render: window.__cnb.gfx().stats,
+    };
+  });
+  check('static world batches into trim-sheet chunks', tech.stats.staticSourceMeshes >= 80 && tech.batches >= 10 && tech.batches <= tech.stats.staticSourceMeshes / 2 && tech.stats.trimSheet.grid === 4,
+    `${tech.stats.staticSourceMeshes} props -> ${tech.batches} chunks, trim ${tech.stats.trimSheet.size}px ${tech.stats.trimSheet.grid}x${tech.stats.trimSheet.grid}`);
+  check('signs and billboards share one packed atlas material', tech.stats.signAtlas && tech.stats.signAtlas.count >= 10 && tech.stats.signAtlas.size <= 2048 && tech.signMeshes >= 1,
+    `${tech.stats.signAtlas?.count} signs in a ${tech.stats.signAtlas?.size}px atlas, ${tech.signMeshes} batched sign meshes`);
+  check('mesh quantization stores Int8 normals, Uint16 UVs and Uint8 colours', tech.normals === 'Int8Array' && tech.uvs === 'Uint16Array' && tech.colors === 'Uint8Array' && tech.stats.batchGeometryBytes.after < tech.stats.batchGeometryBytes.before,
+    `normals ${tech.normals}, uv ${tech.uvs}, colour ${tech.colors}, batch bytes ${tech.stats.batchGeometryBytes.before} -> ${tech.stats.batchGeometryBytes.after}`);
+  check('batch UVs span their trim cell and atlas tile', tech.uv.bad === 0 && tech.uv.signSpan > 0.2 && tech.uv.signSpan < 0.99 && tech.uv.trimSpan > 0.05 && tech.uv.trimSpan <= 0.25,
+    `${tech.uv.chunks} chunks, degenerate ${tech.uv.bad}, max sign U span ${tech.uv.signSpan.toFixed(3)}, max trim U span ${tech.uv.trimSpan.toFixed(3)}`);
+  check('vertex AO is baked into batch colours', tech.stats.bake.vertices >= 1000 && tech.stats.bake.aoMin < 0.8 && tech.stats.bake.aoAvg > 0.6 && tech.stats.bake.aoAvg < 0.95 && tech.stats.bake.occluders >= 50,
+    `${tech.stats.bake.vertices} vertices, AO min ${tech.stats.bake.aoMin.toFixed(2)} avg ${tech.stats.bake.aoAvg.toFixed(2)}, ${tech.stats.bake.occluders} occluders`);
+  check('software occlusion culling tests batch chunks against occluder proxies', tech.culling.active === true && tech.culling.occluders >= 50 && tech.culling.tested > 0 && tech.culling.occluded <= tech.culling.tested,
+    `tested ${tech.culling.tested}, occluded ${tech.culling.occluded}, proxies ${tech.culling.occluders}`);
+  check('cars collapse rigid parts and carry low LOD, impostor and tier function', tech.tiers.every((t) => t.hasLow && t.hasImpostor && t.lowMeshes > 0 && t.lowMeshes <= 12 && t.bodyMeshes < t.bodyParts / 2) && tech.tierOk && tech.tierFn.near === 'high' && tech.tierFn.mid === 'low' && tech.tierFn.far === 'impostor' && tech.tierFn.noImp === 'low' && tech.tierFn.player === 'high',
+    `body parts ${tech.tiers[0].bodyParts} -> ${tech.tiers[0].bodyMeshes} meshes, low ${tech.tiers[0].lowMeshes} meshes, tiers ${tech.tiers.map((t) => `${t.id}:${t.tier}@${t.dist.toFixed(0)}`).join(' ')}`);
+  check('billboard impostor atlas is baked for all six cars', tech.atlas && tech.atlas.tiles === 6 && tech.atlas.material === 'car-impostor' && tech.atlas.w <= 1024 && tech.impostors,
+    JSON.stringify(tech.atlas));
+  check('impostor bake restores the renderer target, viewport and scissor state', tech.rendererState.target === true && tech.rendererState.scissorTest === false && tech.rendererState.vpW > 500 && tech.rendererState.vpH > 400,
+    JSON.stringify(tech.rendererState));
+  check('reflection shader patch compiles under one combined program key', tech.patchKey === 'cnb-refl', `road-asphalt patch key: ${tech.patchKey}`);
+  check('race frame render budget holds', tech.render.render.calls < 1600 && tech.render.render.triangles < 640000 && tech.render.memory.geometries < 700,
+    `calls ${tech.render.render.calls}, triangles ${tech.render.render.triangles}, geometries ${tech.render.memory.geometries}, programs ${tech.render.programs}`);
+  const poolCheck = await page.evaluate(async () => {
+    const r = window.__cnb.state.race;
+    const wait = (ms) => new Promise((res) => setTimeout(res, ms));
+    const before = { ...r.poolStats };
+    for (let k = 0; k < 2; k++) {
+      for (let i = 0; i < 2; i++) r._spawnMissile(r.player, r.aiRacers[0], { ttl: 0.03, speed: 18 });
+      r._spawnMine(r.player, 5); r._spawnMine(r.player, 5);
+      for (const m of r.mines) { m.ttl = 0.03; m.arm = 99; }
+      await wait(380);
+    }
+    return { before, after: { ...r.poolStats }, live: r.missiles.length + r.mines.length, pooled: r.missilePool.length + r.minePool.length };
+  });
+  check('missiles and mines recycle pooled meshes instead of allocating', poolCheck.after.missileReused >= 2 && poolCheck.after.mineReused >= 2 && poolCheck.after.missileCreated === poolCheck.before.missileCreated + 2 && poolCheck.after.mineCreated === poolCheck.before.mineCreated + 2 && poolCheck.live === 0 && poolCheck.pooled >= 4,
+    `missiles created ${poolCheck.after.missileCreated} reused ${poolCheck.after.missileReused}, mines created ${poolCheck.after.mineCreated} reused ${poolCheck.after.mineReused}, pooled ${poolCheck.pooled}`);
+
   // Drive the race with the bot.
   const race1 = await driveRace(page, { style: 'racer', tag: 'race1', maxMs: 115000 });
   check('race 1 reaches results', race1.screen === 'results' && Boolean(race1.outcome), `elapsed ${race1.elapsed.toFixed(1)}s, max ${race1.maxSpeed.toFixed(0)} u/s`);
+  const resultsAudio = await page.evaluate(async () => {
+    const a = window.__cnb.audio;
+    if (!a.ctx || !a.analyser) return { state: 'none', rms: 0 };
+    let best = 0;
+    for (let i = 0; i < 6; i++) {
+      await new Promise((res) => setTimeout(res, 160));
+      if (a.ctx.state !== 'running' || !a.analyser) continue;
+      const buf = new Float32Array(a.analyser.fftSize);
+      a.analyser.getFloatTimeDomainData(buf);
+      let sum = 0;
+      for (const v of buf) sum += v * v;
+      best = Math.max(best, Math.sqrt(sum / buf.length));
+    }
+    return { state: a.ctx.state, rms: best };
+  });
+  check('soundtrack still plays on the results screen', resultsAudio.state === 'running' && resultsAudio.rms > 0.002, `state ${resultsAudio.state}, rms ${resultsAudio.rms.toFixed(4)}`);
+  // Audio self-recovery: a frozen audio clock (context still "running", currentTime stuck) must be
+  // replaced by a fresh context, and a hidden tab must schedule far enough ahead for 1 Hz timers.
+  const audioRecovery = await page.evaluate(async () => {
+    const a = window.__cnb.audio;
+    const wait = (ms) => new Promise((res) => setTimeout(res, ms));
+    const oldCtx = a.ctx; const rec0 = a.recoveries;
+    const frozen = oldCtx.currentTime;
+    Object.defineProperty(oldCtx, 'currentTime', { configurable: true, get: () => frozen });
+    let fresh = null;
+    for (let i = 0; i < 60 && !fresh; i++) {
+      await wait(250);
+      if (a.ctx && a.ctx !== oldCtx && a.recoveries > rec0 && a.ctx.state === 'running') fresh = a.ctx;
+    }
+    if (!fresh) return { fresh: false, rec: a.recoveries - rec0 };
+    const s0 = a.step;
+    let best = 0;
+    for (let i = 0; i < 8; i++) {
+      await wait(180);
+      const buf = new Float32Array(a.analyser.fftSize);
+      a.analyser.getFloatTimeDomainData(buf);
+      let sum = 0; for (const v of buf) sum += v * v;
+      best = Math.max(best, Math.sqrt(sum / buf.length));
+    }
+    const s1 = a.step;
+    const c = a.ctx;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    a.nextNoteTime = c.currentTime + 0.02;
+    a.scheduler();
+    const hiddenAhead = a.nextNoteTime - c.currentTime;
+    delete document.hidden;
+    a.nextNoteTime = c.currentTime + 0.06;
+    a.scheduler();
+    const visibleAhead = a.nextNoteTime - c.currentTime;
+    return { fresh: true, rec: a.recoveries - rec0, state: c.state, rms: best, stepAdv: (s1 - s0 + a.band.loopSteps) % a.band.loopSteps, hiddenAhead, visibleAhead, song: a.band?.song?.id, gain: a.musicBus?.gain.value ?? 0 };
+  });
+  check('frozen audio clock is replaced by a fresh context and music resumes', audioRecovery.fresh && audioRecovery.rec >= 1 && audioRecovery.state === 'running' && audioRecovery.rms > 0.002 && audioRecovery.stepAdv > 5 && audioRecovery.song === 'crash-course' && audioRecovery.gain > 0.2 && audioRecovery.gain < 0.4, JSON.stringify(audioRecovery));
+  check('hidden tabs schedule far ahead; visible tabs keep the short lookahead', audioRecovery.hiddenAhead > 1.4 && audioRecovery.hiddenAhead < 2.2 && audioRecovery.visibleAhead < 0.35, `hidden ${audioRecovery.hiddenAhead?.toFixed(2)} s, visible ${audioRecovery.visibleAhead?.toFixed(2)} s`);
   check('race 1 player finished on podium', race1.outcome?.finished && !race1.outcome?.destroyed && race1.outcome?.position <= 3, `P${race1.outcome?.position}, time ${race1.outcome?.time?.toFixed(2)}s, kills ${race1.outcome?.kills?.drivers?.length}`);
   check('race 1 shows lap and FINISH banners', race1.banners.some((b) => b.startsWith('LAP 2')) && race1.banners.some((b) => b.startsWith('FINISH')), race1.banners.slice(0, 8).join(' / '));
   check('race 1 tickers include missile / hits or lap callouts', race1.tickers.length > 0, race1.tickers.slice(0, 6).join(' | '));
   const st = race1.steer;
   check('D steers right and A steers left', st.right >= 5 && st.rightOk / st.right >= 0.9 && st.left >= 5 && st.leftOk / st.left >= 0.9, `D moved right on ${st.rightOk}/${st.right} ticks, A moved left on ${st.leftOk}/${st.left}`);
+  check('car does not slide sideways at standstill', Boolean(race1.still) && race1.still.speed < 0.2 && race1.still.dd < 0.01 && race1.still.lv < 0.01, `moved ${race1.still ? race1.still.dd.toFixed(4) : '?'} in d, lateral ${race1.still ? race1.still.lv.toFixed(4) : '?'}, speed ${race1.still ? race1.still.speed.toFixed(2) : '?'}`);
+  check('drones are tracked as lock targets', race1.droneLockTicks > 0, `drone lock ticks ${race1.droneLockTicks}`);
   check('track right is screen right in the chase camera', race1.rightDot > 0.75, `mean dot(track right, camera right) = ${race1.rightDot.toFixed(2)}`);
   await shot(page, '08-results.jpg');
   if (race1.outcome?.podium) {

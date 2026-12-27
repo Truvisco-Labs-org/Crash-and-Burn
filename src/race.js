@@ -9,8 +9,9 @@ import {
 } from './data.js';
 import { buildRaceScene } from './world.js';
 import { frameBasis } from './track.js';
-import { createCarModel, createDroneModel, animateCarWheels, setCarFlames, disposeModelGroup } from './carModel.js';
+import { createCarModel, createDroneModel, animateCarWheels, setCarFlames, setCarLOD, disposeModelGroup } from './carModel.js';
 import { Effects } from './effects.js';
+import { bakeCarImpostorAtlas, attachCarImpostor } from './gfx/impostors.js';
 
 const UP = new THREE.Vector3(0, 1, 0);
 const _tmpM = new THREE.Matrix4();
@@ -18,6 +19,15 @@ const _tmpQ = new THREE.Quaternion();
 const _tmpQ2 = new THREE.Quaternion();
 const _tmpV = new THREE.Vector3();
 const _tmpV2 = new THREE.Vector3();
+
+// Detail tiers: full model near the camera, proxy model in the middle distance,
+// billboard impostor far away (see carModel.js setCarLOD and gfx/impostors.js).
+const CAR_LOD_NEAR = 46;
+const CAR_LOD_FAR = 128;
+const DRONE_LOD_NEAR = 40;
+const DRONE_LOD_FAR = 96;
+const MISSILE_POOL_MAX = 16;
+const MINE_POOL_MAX = 24;
 
 const WEAPON_CD = { gun: 'gun', energy: 'energy', missile: 'missile', mine: 'mine' };
 const AMMO_KEYS = ['gun', 'energy', 'missile', 'mine'];
@@ -125,9 +135,17 @@ export class Race {
     this.missiles = [];
     this.mines = [];
     this.drones = [];
+    // Object pools: spent missiles and mines are recycled, never reallocated.
+    this.missilePool = [];
+    this.minePool = [];
+    this.poolStats = { missileCreated: 0, missileReused: 0, mineCreated: 0, mineReused: 0 };
+    this.lodCounts = { high: 0, low: 0, impostor: 0 };
+    this.renderer = opts.renderer || null;
+    this.impostorAtlas = null;
     this._weaponClicks = [];
     this.frameCount = 0;
     this.nitroTrailTimer = 0;
+    this.sprayTimer = 0;
     this.camInit = false;
     this.camLook = new THREE.Vector3();
     this.camUp = new THREE.Vector3(0, 1, 0);
@@ -147,7 +165,11 @@ export class Race {
     // Three.js scene & camera.
     const aspect = opts.aspect || (typeof window !== 'undefined' ? window.innerWidth / window.innerHeight : 16 / 9);
     this.camera = new THREE.PerspectiveCamera(68, aspect, 0.15, 7000);
-    this.world = buildRaceScene(this.track, this.circuit, opts.envMap || null);
+    this.world = buildRaceScene(this.track, this.circuit, opts.envMap || null, {
+      reflectionUniforms: opts.reflectionUniforms || null,
+      sssUniforms: opts.sssUniforms || null,
+      highQuality: opts.highQuality !== false,
+    });
     this.scene = this.world.scene;
     this.effects = new Effects(this.scene);
     if (opts.viewportHeight) this.effects.setViewportHeight(opts.viewportHeight);
@@ -155,6 +177,7 @@ export class Race {
     this._initProjectileArt();
     this._createRacers();
     this._createDrones();
+    this._setupImpostors();
     this._initHud();
     this._bindInput();
     this._computeOrder();
@@ -219,7 +242,7 @@ export class Race {
     }
     return {
       isPlayer, isDrone: false, driver, carModel: model, slot, isChampion,
-      s: startS, d: lane, speed: 0, lateralVel: 0,
+      s: startS, d: lane, speed: 0, lateralVel: 0, yaw: 0, slip: 0,
       armor: { max: armorMax, zones: { front: armorMax, rear: armorMax, left: armorMax, right: armorMax } },
       maxArmor: armorMax, stats, ai,
       alive: true, finished: false, completedLaps: 0, finishPos: null, finishTime: null, finishOrder: null,
@@ -311,6 +334,82 @@ export class Race {
     dome.scale.set(1, 0.8, 1);
     g.add(dome);
     return g;
+  }
+
+  _acquireMissileMesh(color) {
+    let g = this.missilePool.pop();
+    if (g) this.poolStats.missileReused++;
+    else { this.poolStats.missileCreated++; g = this._makeMissileMesh(color); }
+    g.userData.glowMat.color.set(color || '#ffb347').multiplyScalar(2.8);
+    g.visible = true;
+    this.scene.add(g);
+    return g;
+  }
+
+  _releaseMissileMesh(g) {
+    this.scene.remove(g);
+    g.visible = false;
+    if (this.missilePool.length < MISSILE_POOL_MAX) this.missilePool.push(g);
+    else g.userData.glowMat?.dispose();
+  }
+
+  _acquireMineMesh() {
+    let g = this.minePool.pop();
+    if (g) this.poolStats.mineReused++;
+    else { this.poolStats.mineCreated++; g = this._makeMineMesh(); }
+    g.visible = true;
+    this.scene.add(g);
+    return g;
+  }
+
+  _releaseMineMesh(g) {
+    this.scene.remove(g);
+    g.visible = false;
+    if (this.minePool.length < MINE_POOL_MAX) this.minePool.push(g);
+  }
+
+  // ------------------------------------------------------------------ LOD + impostors
+  _setupImpostors() {
+    if (!this.renderer) return;
+    this.impostorAtlas = bakeCarImpostorAtlas(this.renderer, {
+      envMap: this.world?.scene?.environment || null,
+      cars: this.racers.map((r) => ({ driver: r.driver, low: r.carModel.low })),
+    });
+    if (!this.impostorAtlas) return;
+    for (const r of this.racers) attachCarImpostor(r.carModel, this.impostorAtlas);
+  }
+
+  lodTierFor(dist, isPlayer = false, hasImpostor = true) {
+    if (isPlayer) return 'high';
+    if (dist < CAR_LOD_NEAR) return 'high';
+    if (dist < CAR_LOD_FAR) return 'low';
+    return hasImpostor ? 'impostor' : 'low';
+  }
+
+  _updateCarLod() {
+    const camPos = this.camera.position;
+    const camQuat = this.camera.quaternion;
+    const counts = { high: 0, low: 0, impostor: 0 };
+    for (const r of this.racers) {
+      const m = r.carModel;
+      if (!m) continue;
+      const tier = this.lodTierFor(camPos.distanceTo(m.group.position), r.isPlayer, Boolean(m.impostor));
+      if (m.lodTier !== tier) setCarLOD(m, tier);
+      counts[tier]++;
+      if (tier === 'impostor' && m.impostor) {
+        _tmpQ.copy(m.group.quaternion).invert().multiply(camQuat);
+        m.impostor.quaternion.copy(_tmpQ);
+      }
+    }
+    for (const d of this.drones) {
+      const m = d.model;
+      if (!m || !m.group) continue;
+      const dist = camPos.distanceTo(m.group.position);
+      const tier = dist < DRONE_LOD_NEAR ? 'high' : dist < DRONE_LOD_FAR ? 'low' : (m.impostor ? 'impostor' : 'low');
+      if (m.lodTier !== tier) setCarLOD(m, tier);
+      counts[tier]++;
+    }
+    this.lodCounts = counts;
   }
 
   // ------------------------------------------------------------------ HUD setup
@@ -575,6 +674,7 @@ export class Race {
     this._poseGrid(dt);
     this._updateCamera(dt);
     this.world.update(dt, this.time, this.camera);
+    this._updateCarLod();
     this.effects.update(dt, this.camera);
     this._updateHudFast(dt);
     this.audio?.updateEngine(true, 0, this.input.throttle ? 1 : 0, false, false, 0);
@@ -639,6 +739,7 @@ export class Race {
 
     this._updateCamera(dt);
     this.world.update(dt, time, this.camera);
+    this._updateCarLod();
     this.effects.update(dt, this.camera);
     this._updateHudFast(dt);
     this.hudSlowTimer -= dt;
@@ -824,14 +925,34 @@ export class Race {
 
       // Steering & lateral inertia. +1 steers right (+d, screen right): D goes right, A goes left.
       const steerTarget = (input.right ? 1 : 0) - (input.left ? 1 : 0);
-      this.steerInput += (steerTarget - this.steerInput) * Math.min(1, dt * (7.5 + 5 * surf.grip));
-      const speedFactor = 0.38 + 0.62 * Math.min(1, p.speed / 60);
-      const maxLat = 14.2 * this.stats.handling * surf.grip * speedFactor * (wantNitro ? 0.86 : 1);
-      const response = 3.2 + surf.grip * 6.6;
-      p.lateralVel += (steerTarget * maxLat - p.lateralVel) * Math.min(1, dt * response);
+      this.steerInput += (steerTarget - this.steerInput) * Math.min(1, dt * (20 + 5 * surf.grip));
+
+      // Car heading, in radians off the track tangent. The nose only turns while the car rolls, and the
+      // steering lock shrinks with speed: a slow car turns tightly, a fast car stays calm.
+      const speedK = Math.min(1, p.speed / 70);
+      const rolling = Math.min(1, p.speed / 6);
+      const maxYaw = (0.355 - 0.15 * speedK) * this.stats.handling * (wantNitro ? 0.88 : 1);
+      const targetYaw = this.steerInput * maxYaw * rolling;
+      const yawResponse = 19 + 4 * surf.grip;
+      p.yaw += (targetYaw - p.yaw) * Math.min(1, dt * yawResponse);
+
+      // Tire grip: the contact patch pulls the sideways velocity toward "rolling along the nose".
+      // The gap between the two is the slip. Good grip cancels slip fast (planted); ice, oil and water
+      // let it persist, so the car keeps sliding after the nose has turned (drift). At a standstill the
+      // heading cannot turn and the sideways velocity is zero, so the car never slides on the spot.
+      const rollLat = p.speed * Math.sin(p.yaw);
+      const gripRate = 5 + 11 * surf.grip;
+      p.lateralVel += (rollLat - p.lateralVel) * Math.min(1, dt * gripRate);
+      p.slip = p.lateralVel - rollLat;
+
+      // Centrifugal push toward the outside of the corner: small on asphalt, wide on slick surfaces.
       // Positive curvature is a left turn, so the outward slide pushes toward +d (right).
-      const slide = f.curvature * p.speed * p.speed * 0.032 * (1.2 - surf.grip);
+      const slide = f.curvature * p.speed * p.speed * 0.03 * (1.15 - surf.grip * 0.9);
       p.d += (p.lateralVel + slide) * dt;
+
+      // Cornering scrub: a hard corner at speed scrubs off pace like real tires, and sliding scrubs more.
+      const scrub = Math.abs(p.slip) * 0.5 + Math.abs(p.yaw) * p.speed * 1.15;
+      if (p.speed > 12) p.speed = Math.max(0, p.speed - scrub * dt);
 
       const limit = hw - 1.55;
       if (Math.abs(p.d) > limit) {
@@ -850,6 +971,7 @@ export class Race {
           if (this.nitroActive) this.nitroActive = false;
         }
         p.lateralVel = 0;
+        p.yaw *= 0.35;
       }
     }
 
@@ -887,6 +1009,22 @@ export class Race {
     }
 
     const f2 = tr.frameAt(p.s);
+    // Wheel spray / roost on wet and loose surfaces, plus tire haze under hard driving.
+    this.sprayTimer -= dt;
+    if (this.sprayTimer <= 0 && p.speed > 16) {
+      const spraySpec = {
+        water: ['#d5f2ff', 6, 1.0], ice: ['#e6f7ff', 5, 0.8], mud: ['#b58552', 7, 1.1], oil: ['#8f93a6', 4, 0.6],
+      }[surface];
+      this.sprayTimer = spraySpec ? 0.04 : 0.06;
+      const rear = _tmpV2.copy(f2.pos).addScaledVector(f2.right, p.d).addScaledVector(f2.tangent, -2.9).addScaledVector(f2.up, 0.12);
+      const vel = _tmpV.copy(f2.tangent).multiplyScalar(p.speed * 0.16);
+      if (spraySpec) {
+        const power = clamp(p.speed / this.stats.topSpeed, 0.2, 1.3) * spraySpec[2];
+        this.effects.spray(rear, vel, spraySpec[0], spraySpec[1], power);
+      } else if (p.speed > this.stats.topSpeed * 0.72 && (this.nitroActive || Math.abs(this.steerInput) > 0.6)) {
+        this.effects.smoke(rear, vel, '#7b8088', 2, 0.7);
+      }
+    }
     this._poseRacer(p, dt, f2, this.steerInput);
   }
 
@@ -897,6 +1035,8 @@ export class Race {
     this.nitroActive = false;
     this.lateralVel = 0;
     p.lateralVel = 0;
+    p.yaw += (0 - p.yaw) * Math.min(1, dt * 6);
+    p.slip = 0;
     this.steerInput += (0 - this.steerInput) * Math.min(1, dt * 6);
     p.d += ((hw - 2.45) - p.d) * Math.min(1, dt * 4.5);
     const targetSpeed = input.brake ? 8 : (input.throttle ? 46 : 20);
@@ -946,6 +1086,8 @@ export class Race {
     p.speed += (30 - p.speed) * Math.min(1, dt * 0.9);
     p.s += p.speed * dt;
     p.lateralVel *= Math.max(0, 1 - dt * 2.2);
+    p.yaw += (0 - p.yaw) * Math.min(1, dt * 5);
+    p.slip = p.lateralVel;
     p.d = clamp(p.d + p.lateralVel * dt, -(tr.halfWidth - 1.55), tr.halfWidth - 1.55);
     this.steerInput += (0 - this.steerInput) * Math.min(1, dt * 4);
     const f = tr.frameAt(p.s);
@@ -956,6 +1098,23 @@ export class Race {
   _entityPoint(target, height = 1.0) {
     const f = this.track.frameAt(target.s);
     return f.pos.clone().addScaledVector(f.right, target.d).addScaledVector(f.up, height);
+  }
+
+  // Forward distance along the loop from `from` to `to`, in [0, track length).
+  // Drones wrap their s every lap, so their s values must never be subtracted directly.
+  _trackGap(from, to) {
+    const L = this.track.length;
+    const gap = (to - from) % L;
+    return gap < 0 ? gap + L : gap;
+  }
+
+  // Signed distance along the loop, in (-L/2, L/2]. Positive means `to` is ahead of `from`.
+  _shortGap(from, to) {
+    const L = this.track.length;
+    let gap = (to - from) % L;
+    if (gap > L / 2) gap -= L;
+    else if (gap < -L / 2) gap += L;
+    return gap;
   }
 
   _updateLockTarget() {
@@ -983,16 +1142,16 @@ export class Race {
       const score = gap + lat * 1.5;
       if (score < bestScore) { bestScore = score; best = r; }
     }
-    if (!best) {
-      for (const d of this.drones) {
-        if (!d.alive) continue;
-        const gap = d.s - p.s;
-        if (gap < 3 || gap > range * 0.8) continue;
-        const lat = Math.abs(d.d - p.d);
-        if (lat > this.track.halfWidth) continue;
-        const score = gap + lat * 1.5 + 6;
-        if (score < bestScore) { bestScore = score; best = d; }
-      }
+    // Drones compete for the lock on the same terms as rivals, judged by how far ahead they are on the loop.
+    for (const d of this.drones) {
+      if (!d.alive) continue;
+      const gap = this._trackGap(p.s, d.s);
+      if (gap < 3 || gap > range) continue;
+      const lat = Math.abs(d.d - p.d);
+      if (lat > this.track.halfWidth) continue;
+      // Small penalty: at equal distance a rival stays the preferred target.
+      const score = gap + lat * 1.5 + 6;
+      if (score < bestScore) { bestScore = score; best = d; }
     }
     this.lockTarget = best;
   }
@@ -1016,7 +1175,7 @@ export class Race {
     const muzzle = new THREE.Vector3().copy(f.pos).addScaledVector(f.right, p.d).addScaledVector(f.tangent, 2.8).addScaledVector(f.up, 0.95);
     const target = this.lockTarget;
     const targetPos = target ? this._entityPoint(target, 1.0) : null;
-    const targetGap = target ? target.s - p.s : 0;
+    const targetGap = target ? (target.isDrone ? this._trackGap(p.s, target.s) : target.s - p.s) : 0;
 
     if (wId === 'mine') {
       this.ammo.mine--;
@@ -1121,8 +1280,7 @@ export class Race {
   // ------------------------------------------------------------------ Missiles, mines, drones
   _spawnMissile(owner, target, opts = {}) {
     const color = opts.color || owner.driver.color2 || '#ffb347';
-    const mesh = this._makeMissileMesh(color);
-    this.scene.add(mesh);
+    const mesh = this._acquireMissileMesh(color);
     this.missiles.push({
       owner, target, s: owner.s + 3.1, d: owner.d,
       speed: Math.max(opts.speed || 108, owner.speed + 46), baseSpeed: opts.speed || 108,
@@ -1155,7 +1313,7 @@ export class Race {
 
       let exploded = false;
       if (t) {
-        const gap = t.s - m.s;
+        const gap = t.isDrone ? this._shortGap(m.s, t.s) : t.s - m.s;
         const lat = Math.abs(t.d - m.d);
         const hitRadius = t.isDrone ? 2.8 : 2.7;
         if (gap <= 1.7 && gap > -3.2) {
@@ -1185,8 +1343,7 @@ export class Race {
           const pos = this._entityPoint(m, 0.95);
           this.effects.smallExplosion(pos, m.color, 0.55);
         }
-        this.scene.remove(m.mesh);
-        m.mesh.userData.glowMat?.dispose();
+        this._releaseMissileMesh(m.mesh);
         this.missiles.splice(i, 1);
         continue;
       }
@@ -1211,8 +1368,7 @@ export class Race {
 
   _spawnMine(owner, damage) {
     const s = owner.s - 4.3;
-    const mesh = this._makeMineMesh();
-    this.scene.add(mesh);
+    const mesh = this._acquireMineMesh();
     this.mines.push({ owner, s, d: owner.d, age: 0, arm: 0.55, ttl: 26, damage, mesh, phase: Math.random() * 6.28 });
     if (!owner.isPlayer) {
       const gap = s - this.player.s;
@@ -1251,7 +1407,7 @@ export class Race {
         }
       }
       if (triggered || m.ttl <= 0) {
-        this.scene.remove(m.mesh);
+        this._releaseMineMesh(m.mesh);
         this.mines.splice(i, 1);
         continue;
       }
@@ -1285,7 +1441,8 @@ export class Race {
     for (const d of this.drones) {
       if (!d.alive) continue;
       d.ramCooldown = Math.max(0, d.ramCooldown - dt);
-      d.s += d.speed * dt;
+      // Drones loop the circuit, so their s stays wrapped to one lap while racers keep absolute s.
+      d.s = (d.s + d.speed * dt) % this.track.length;
       // Meander slowly inside its lane.
       const targetD = d.baseLane + Math.sin(this.time * 0.45 + d.phase) * hw * 0.12;
       d.d += (targetD - d.d) * Math.min(1, dt * 0.7);
@@ -1298,7 +1455,7 @@ export class Race {
     if (d.ramCooldown > 0) return;
     for (const r of this.racers) {
       if (!r.alive || r.inPit || r.finished) continue;
-      const gap = d.s - r.s;
+      const gap = this._shortGap(d.s, r.s);
       if (Math.abs(gap) < 3.6 && Math.abs(d.d - r.d) < 2.5) {
         d.ramCooldown = 0.85;
         const side = Math.sign(r.d - d.d) || 1;
@@ -1459,7 +1616,7 @@ export class Race {
     }
     for (const d of this.drones) {
       if (!d.alive) continue;
-      const agap = Math.abs(d.s - source.s);
+      const agap = Math.abs(this._shortGap(source.s, d.s));
       if (agap < 6 || agap > 42) continue;
       const score = 0.24 * (1 - agap / 55) * randRange(0.7, 1.2);
       if (score > bestScore) { bestScore = score; best = d; }
@@ -1494,7 +1651,7 @@ export class Race {
 
     const target = this._pickAiTarget(source);
     if (!target) return;
-    const gap = target.s - source.s;
+    const gap = target.isDrone ? this._shortGap(source.s, target.s) : target.s - source.s;
     const agap = Math.abs(gap);
     const fs = tr.frameAt(source.s);
     const muzzle = new THREE.Vector3().copy(fs.pos).addScaledVector(fs.right, source.d).addScaledVector(fs.tangent, 2.6).addScaledVector(fs.up, 0.95);
@@ -1808,7 +1965,11 @@ export class Race {
     frameBasis(_tmpM, frame);
     _tmpQ.setFromRotationMatrix(_tmpM);
     // Positive steer means steering right (+d). Local +X is the driver's left, so yaw is negative.
-    const yaw = clamp(-(steerVal * 0.15 + r.lateralVel * 0.007), -0.32, 0.32);
+    // The player's nose follows the tire model: heading plus a little extra angle while the car slides (drift look).
+    const heading = r.isPlayer
+      ? (r.yaw || 0) + Math.atan2(r.slip || 0, Math.max(8, r.speed)) * 0.5
+      : steerVal * 0.15 + r.lateralVel * 0.007;
+    const yaw = clamp(-heading, -0.42, 0.42);
     if (Math.abs(yaw) > 0.0001) {
       _tmpQ2.setFromAxisAngle(UP, yaw);
       _tmpQ.multiply(_tmpQ2);
@@ -1936,7 +2097,10 @@ export class Race {
     el.reticle.classList.toggle('champion', Boolean(t.isChampion));
     el.reticle.classList.toggle('drone', Boolean(t.isDrone));
     if (el.lockLabel) el.lockLabel.textContent = t.isDrone ? 'DRONE' : `${t.driver.name}${t.isChampion ? ' ★' : ''}`;
-    if (el.lockDist) el.lockDist.textContent = `${Math.max(0, Math.round(t.s - p.s))}M`;
+    if (el.lockDist) {
+      const dist = t.isDrone ? this._trackGap(p.s, t.s) : t.s - p.s;
+      el.lockDist.textContent = `${Math.max(0, Math.round(dist))}M`;
+    }
   }
 
   _updateHudFast(dt) {
@@ -2128,6 +2292,12 @@ export class Race {
       m.mesh.userData.glowMat?.dispose();
     }
     for (const m of this.mines) this.scene.remove(m.mesh);
+    for (const g of this._missilePool) { this.scene.remove(g); g.userData.glowMat?.dispose(); }
+    for (const g of this._minePool) this.scene.remove(g);
+    this.missilePool = [];
+    this.minePool = [];
+    this.impostorAtlas?.dispose();
+    this.impostorAtlas = null;
     this.missiles = [];
     this.mines = [];
     for (const r of this.racers || []) {

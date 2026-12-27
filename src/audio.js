@@ -4,6 +4,14 @@
 
 import { RockBand } from './soundtrack.js';
 
+// The music scheduler looks this far ahead on the audio clock. Hidden tabs get a long lookahead
+// because background timers may fire only about once a second.
+const VISIBLE_LOOKAHEAD = 0.16;
+const HIDDEN_LOOKAHEAD = 1.6;
+// A waking context keeps its buffered notes as long as they end within this bound (the hidden
+// lookahead plus the last step that can overshoot it).
+const WAKE_MAX_AHEAD = HIDDEN_LOOKAHEAD + 0.3;
+
 export class GameAudio {
   constructor() {
     this.ctx = null;
@@ -16,65 +24,286 @@ export class GameAudio {
     this.step = 0;
     this.nextNoteTime = 0;
     this.musicTimer = null;
+    this.watchTimer = null;
     this.engine = null;
     this.lastEngineUpdate = 0;
     this.lastGun = 0;
+    this.recoveries = 0;
+    this._onState = () => this._handleStateChange();
+    this._stalledSince = 0;
+    this._lastResumeTry = 0;
+    this._silentChecks = 0;
+    this._lastScheduledAt = 0;
+    this._lastRecoveryAt = 0;
+    this._everRan = false;
+    this._stepErrors = 0;
+    this._clockCtx = null;
+    this._clockAt = 0;
+    this._clockWall = 0;
+    this._clockStallAt = 0;
   }
 
   init() {
-    if (this.ctx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    if (this.ctx && this.ctx.state !== 'closed') {
       this.resume();
       return;
     }
+    // Never create a context before the first user gesture: browsers block it, warn, and on some
+    // browsers leave it suspended until the page is reloaded.
+    const ua = typeof navigator !== 'undefined' ? navigator.userActivation : null;
+    if (ua && !ua.hasBeenActive && !this.ctx) return;
     try {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return;
-      const ctx = new AC();
-      this.ctx = ctx;
-      this.master = ctx.createGain();
-      this.master.gain.value = 0.82;
-      this.compressor = ctx.createDynamicsCompressor();
-      this.compressor.threshold.value = -15;
-      this.compressor.knee.value = 22;
-      this.compressor.ratio.value = 5;
-      this.compressor.attack.value = 0.004;
-      this.compressor.release.value = 0.2;
-      this.master.connect(this.compressor);
-      this.compressor.connect(ctx.destination);
-
-      this.musicBus = ctx.createGain();
-      this.musicBus.gain.value = this.musicOn ? this._musicLevel() : 0;
-      this.musicBus.connect(this.master);
-
-      this.sfxBus = ctx.createGain();
-      this.sfxBus.gain.value = this.sfxOn ? 0.75 : 0;
-      this.sfxBus.connect(this.master);
-
-      // Noise buffer (drums, weapons, explosions).
-      const len = ctx.sampleRate * 2;
-      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-      const data = buf.getChannelData(0);
-      for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
-      this.noiseBuf = buf;
-
-      // The rock and heavy metal band: guitars, bass, drums, piano and organ.
-      this.band = new RockBand(ctx, this.musicBus, this.noiseBuf);
-      this.band.setSong(this.trackId);
-
-      this.initEngine();
-      this.ready = true;
-      this.nextNoteTime = ctx.currentTime + 0.08;
-      this.musicTimer = setInterval(() => this.scheduler(), 45);
-      this.resume();
+      this._teardown();
+      this._build(new AC());
     } catch (e) {
       console.warn('Audio init failed', e);
-      this.ctx = null;
+      try { this._teardown(); } catch (e2) { /* nothing left to clean up */ }
     }
   }
 
+  // Create the whole audio graph on a context. Also used to rebuild it in place when it dies.
+  _build(ctx) {
+    this.ctx = ctx;
+    this.master = ctx.createGain();
+    this.master.gain.value = 0.82;
+    this.compressor = ctx.createDynamicsCompressor();
+    this.compressor.threshold.value = -15;
+    this.compressor.knee.value = 22;
+    this.compressor.ratio.value = 5;
+    this.compressor.attack.value = 0.004;
+    this.compressor.release.value = 0.2;
+    this.master.connect(this.compressor);
+    // The analyser lets the watchdog check that real samples still leave the master chain.
+    this.analyser = ctx.createAnalyser();
+    this.analyser.fftSize = 1024;
+    this.analyser.smoothingTimeConstant = 0;
+    this.compressor.connect(this.analyser);
+    this.analyser.connect(ctx.destination);
+
+    this.musicBus = ctx.createGain();
+    this.musicBus.gain.value = this.musicOn ? this._musicLevel() : 0;
+    this.musicBus.connect(this.master);
+
+    this.sfxBus = ctx.createGain();
+    this.sfxBus.gain.value = this.sfxOn ? 0.75 : 0;
+    this.sfxBus.connect(this.master);
+
+    // Noise buffer (drums, weapons, explosions).
+    const len = ctx.sampleRate * 2;
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    this.noiseBuf = buf;
+    this._anBuf = new Float32Array(this.analyser.fftSize);
+
+    // The rock and heavy metal band: guitars, bass, drums, piano and organ.
+    this.band = new RockBand(ctx, this.musicBus, this.noiseBuf);
+    this.band.setSong(this.trackId);
+
+    this.initEngine();
+    this._everRan = ctx.state === 'running';
+    this.ready = true;
+    this.step = 0;
+    this.nextNoteTime = ctx.currentTime + 0.08;
+    this._stalledSince = 0;
+    this._lastResumeTry = 0;
+    this._silentChecks = 0;
+    this._lastScheduledAt = 0;
+    this._clockCtx = ctx;
+    this._clockAt = ctx.currentTime;
+    this._clockWall = performance.now();
+    this._clockStallAt = 0;
+    if (typeof ctx.addEventListener === 'function') ctx.addEventListener('statechange', this._onState);
+    clearInterval(this.musicTimer);
+    clearInterval(this.watchTimer);
+    this.musicTimer = setInterval(() => this.scheduler(), 45);
+    this.watchTimer = setInterval(() => this.watchdog(), 500);
+    this.resume();
+  }
+
+  // Drop every node, timer and listener of the current graph.
+  _teardown() {
+    clearInterval(this.musicTimer);
+    clearInterval(this.watchTimer);
+    this.musicTimer = null;
+    this.watchTimer = null;
+    const ctx = this.ctx;
+    if (ctx && typeof ctx.removeEventListener === 'function') {
+      try { ctx.removeEventListener('statechange', this._onState); } catch (e) { /* already gone */ }
+    }
+    const e = this.engine;
+    if (e) {
+      for (const stop of [() => e.osc1.stop(), () => e.osc2.stop(), () => e.osc3.stop(), () => e.noise.stop()]) {
+        try { stop(); } catch (err) { /* already stopped */ }
+      }
+    }
+    const nodes = [e?.gain, e?.noiseGain, e?.noiseFilter, this.master, this.compressor, this.analyser, this.musicBus, this.sfxBus, this.band?.fade, this.band?.comp];
+    for (const node of nodes) {
+      try { node?.disconnect(); } catch (err) { /* already disconnected */ }
+    }
+    this.ctx = null;
+    this.master = null;
+    this.compressor = null;
+    this.analyser = null;
+    this.musicBus = null;
+    this.sfxBus = null;
+    this.engine = null;
+    this.band = null;
+    this.noiseBuf = null;
+    this._anBuf = null;
+    this._clockCtx = null;
+    this._clockStallAt = 0;
+    this.ready = false;
+  }
+
+  // Rebuild the graph: on the same context by default, or on a brand-new context when that one is dead.
+  _recover(reason, fresh = false) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    const oldCtx = this.ctx;
+    this._lastRecoveryAt = performance.now();
+    try {
+      this._teardown();
+      let ctx = oldCtx;
+      if (!ctx || ctx.state === 'closed' || fresh) {
+        try { if (oldCtx && oldCtx.state !== 'closed') oldCtx.close().catch(() => {}); } catch (e) { /* already closed */ }
+        ctx = new AC();
+      }
+      this._build(ctx);
+      this.recoveries++;
+      console.warn(`Audio restarted (${reason})`);
+    } catch (e) {
+      console.warn('Audio restart failed', e);
+      // Leave no half-built graph behind: the next gesture starts again from init().
+      try { this._teardown(); } catch (e2) { /* nothing left to clean up */ }
+    }
+  }
+
+  // Wake a context that the browser left suspended or interrupted (sleep, device change, background tab).
   resume() {
-    if (!this.ctx) return;
-    if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+    const ctx = this.ctx;
+    if (!ctx || ctx.state === 'running' || ctx.state === 'closed') return;
+    try {
+      const p = ctx.resume();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (e) { /* the watchdog keeps trying */ }
+  }
+
+  _handleStateChange() {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    if (ctx.state === 'running') {
+      // Back on the clock: keep notes that are already scheduled, skip whatever was missed.
+      this._everRan = true;
+      const now = ctx.currentTime;
+      if (this.nextNoteTime < now + 0.04 || this.nextNoteTime > now + WAKE_MAX_AHEAD) this.nextNoteTime = now + 0.06;
+      this._lastScheduledAt = performance.now();
+      this._stalledSince = 0;
+      this._lastResumeTry = 0;
+      this._clockAt = now;
+      this._clockWall = performance.now();
+      this._clockStallAt = 0;
+    }
+  }
+
+  _restartScheduler() {
+    clearInterval(this.musicTimer);
+    this.nextNoteTime = this.ctx ? this.ctx.currentTime + 0.06 : 0;
+    this.musicTimer = setInterval(() => this.scheduler(), 45);
+    this._lastScheduledAt = performance.now();
+  }
+
+  // Runs twice a second. Brings back a dead context, a dead output chain or a dead scheduler.
+  watchdog() {
+    const ctx = this.ctx;
+    if (!ctx || !this.ready) return;
+    const perf = performance.now();
+    if (ctx.state === 'closed') {
+      this._recover('context closed', true);
+      return;
+    }
+    if (ctx.state !== 'running') {
+      if (!this._stalledSince) this._stalledSince = perf;
+      if (perf - this._lastResumeTry > 900) {
+        this._lastResumeTry = perf;
+        this.resume();
+      }
+      // Still dead after 12 s of retries on a visible page, and it has worked before: start over on a
+      // fresh context. A context that never ran is left for the next user gesture instead.
+      if (this._everRan && !document.hidden && perf - this._stalledSince > 12000 && (!this._lastRecoveryAt || perf - this._lastRecoveryAt > 15000)) {
+        this._stalledSince = perf;
+        this._recover(`stalled in state "${ctx.state}"`, true);
+      }
+      this._silentChecks = 0;
+      return;
+    }
+    this._stalledSince = 0;
+    const hidden = typeof document !== 'undefined' && document.hidden;
+    // A context can stay "running" while its output stream is dead: currentTime then freezes
+    // (or crawls). The scheduled notes run out, the music stops, and no new sound ever starts
+    // because everything is timed against that clock. Watch it and start over on a fresh context,
+    // which is the same thing a page refresh does.
+    const clock = ctx.currentTime;
+    if (this._clockCtx !== ctx || hidden || clock < this._clockAt) {
+      // New context, hidden page (rendering may pause) or a restarted stream: start a new window.
+      this._clockCtx = ctx;
+      this._clockAt = clock;
+      this._clockWall = perf;
+      this._clockStallAt = 0;
+    } else if (perf - this._clockWall >= 3000) {
+      const elapsed = perf - this._clockWall;
+      if ((clock - this._clockAt) * 1000 >= elapsed * 0.1) {
+        // The clock keeps pace (at least a tenth of wall time): healthy window.
+        this._clockAt = clock;
+        this._clockWall = perf;
+        this._clockStallAt = 0;
+      } else if (!this._clockStallAt) {
+        // First bad window: nudge the stream and give it one more second.
+        this._clockStallAt = perf;
+        try {
+          const p = ctx.resume();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch (e) { /* the next window decides */ }
+      } else if (perf - this._clockStallAt >= 1000 && (!this._lastRecoveryAt || perf - this._lastRecoveryAt > 8000)) {
+        this._clockStallAt = 0;
+        this._recover('audio clock stalled', true);
+        return;
+      }
+    }
+    // The scheduler must keep running while music is on and the page is visible.
+    if (this.musicOn && !hidden && perf - this._lastScheduledAt > 2500) {
+      this._restartScheduler();
+      return;
+    }
+    // Digital silence or non-finite samples from a running context with music scheduled:
+    // the output chain is dead. Rebuild it.
+    if (!this.musicOn || !this.band || !this.band.song || hidden || perf - this._lastScheduledAt > 1500) {
+      this._silentChecks = 0;
+      return;
+    }
+    const buf = this._anBuf;
+    if (!buf) return;
+    let peak = 0;
+    let bad = false;
+    try { this.analyser.getFloatTimeDomainData(buf); } catch (e) { return; }
+    for (let i = 0; i < buf.length; i++) {
+      const v = buf[i];
+      if (!Number.isFinite(v)) { bad = true; break; }
+      const a = v < 0 ? -v : v;
+      if (a > peak) peak = a;
+    }
+    if (bad || peak === 0) {
+      this._silentChecks++;
+      if (this._silentChecks >= 6) {
+        // Rebuild on the same context first; if that just happened, the context itself is dead.
+        const fresh = this._lastRecoveryAt > 0 && perf - this._lastRecoveryAt < 20000;
+        this._recover(bad ? 'non-finite output' : 'silent output', fresh);
+      }
+    } else {
+      this._silentChecks = 0;
+    }
   }
 
   _musicLevel() {
@@ -91,8 +320,9 @@ export class GameAudio {
   }
 
   setMusicIntensity(v) {
-    this.musicIntensity = v;
-    if (!this.ctx) return;
+    if (!Number.isFinite(v)) return;
+    this.musicIntensity = Math.max(0, Math.min(1.5, v));
+    if (!this.ctx || !this.musicBus) return;
     this.musicBus.gain.setTargetAtTime(this.musicOn ? this._musicLevel() : 0, this.ctx.currentTime, 0.2);
   }
 
@@ -114,23 +344,35 @@ export class GameAudio {
     const now = this.ctx.currentTime;
     this.step = 0;
     this.nextNoteTime = now + (this.ctx.state === 'running' ? 0.2 : 0.08);
+    this._lastScheduledAt = performance.now();
   }
 
   // ------------------------------------------------------------------ Music
   scheduler() {
     const ctx = this.ctx;
     if (!ctx || !this.ready || !this.band) return;
-    if (ctx.state !== 'running') {
-      this.nextNoteTime = ctx.currentTime + 0.06;
-      return;
-    }
+    if (ctx.state !== 'running') return;
+    const now = ctx.currentTime;
+    const hidden = typeof document !== 'undefined' && document.hidden;
+    const horizon = hidden ? HIDDEN_LOOKAHEAD : VISIBLE_LOOKAHEAD;
     // After a background tab or a hitch, skip ahead instead of bursting notes.
-    if (this.nextNoteTime < ctx.currentTime - 0.25) this.nextNoteTime = ctx.currentTime + 0.05;
-    while (this.nextNoteTime < ctx.currentTime + 0.16) {
-      if (this.musicOn) this.band.scheduleStep(this.step, this.nextNoteTime);
+    if (this.nextNoteTime < now - 0.25) this.nextNoteTime = now + 0.05;
+    while (this.nextNoteTime < now + horizon) {
+      const t = this.nextNoteTime;
+      const step = this.step;
+      // Advance the clock before scheduling: one bad step must never freeze the soundtrack.
       this.nextNoteTime += this.band.stepDur;
       this.step = (this.step + 1) % this.band.loopSteps;
+      if (this.musicOn) {
+        try {
+          if (t > 0) this.band.scheduleStep(step, t);
+        } catch (e) {
+          this._stepErrors++;
+          if (this._stepErrors <= 3) console.warn(`Soundtrack step ${step} failed`, e);
+        }
+      }
     }
+    this._lastScheduledAt = performance.now();
   }
 
   // ------------------------------------------------------------------ Engine
@@ -174,70 +416,86 @@ export class GameAudio {
     if (now - this.lastEngineUpdate < 0.04 && active) return;
     this.lastEngineUpdate = now;
     const e = this.engine;
-    if (!active) {
-      e.gain.gain.setTargetAtTime(0, now, 0.08);
-      e.noiseGain.gain.setTargetAtTime(0, now, 0.08);
-      return;
-    }
-    const sr = Math.max(0, Math.min(1.25, speedRatio));
-    const base = 52 + sr * 116 + (nitro ? 22 : 0) + (throttle ? 7 : 0) - (inPit ? 16 : 0) + (offset % 5);
-    e.osc1.frequency.setTargetAtTime(base, now, 0.045);
-    e.osc2.frequency.setTargetAtTime(base * 0.5, now, 0.045);
-    e.osc3.frequency.setTargetAtTime(base * 1.505, now, 0.045);
-    e.filter.frequency.setTargetAtTime(340 + sr * 1100 + (throttle ? 260 : 0) + (nitro ? 650 : 0), now, 0.06);
-    const targetGain = (this.sfxOn ? 1 : 0) * (0.085 + sr * 0.075 + (throttle ? 0.055 : 0) + (nitro ? 0.045 : 0));
-    e.gain.gain.setTargetAtTime(targetGain, now, 0.06);
-    e.noiseGain.gain.setTargetAtTime((this.sfxOn ? 1 : 0) * (0.008 + sr * 0.024 + (nitro ? 0.02 : 0)), now, 0.08);
-    e.noiseFilter.frequency.setTargetAtTime(480 + sr * 720, now, 0.08);
+    try {
+      if (!active) {
+        e.gain.gain.setTargetAtTime(0, now, 0.08);
+        e.noiseGain.gain.setTargetAtTime(0, now, 0.08);
+        return;
+      }
+      const sr = Number.isFinite(speedRatio) ? Math.max(0, Math.min(1.25, speedRatio)) : 0;
+      const off = Number.isFinite(offset) ? offset % 5 : 0;
+      const base = 52 + sr * 116 + (nitro ? 22 : 0) + (throttle ? 7 : 0) - (inPit ? 16 : 0) + off;
+      e.osc1.frequency.setTargetAtTime(base, now, 0.045);
+      e.osc2.frequency.setTargetAtTime(base * 0.5, now, 0.045);
+      e.osc3.frequency.setTargetAtTime(base * 1.505, now, 0.045);
+      e.filter.frequency.setTargetAtTime(340 + sr * 1100 + (throttle ? 260 : 0) + (nitro ? 650 : 0), now, 0.06);
+      const targetGain = (this.sfxOn ? 1 : 0) * (0.085 + sr * 0.075 + (throttle ? 0.055 : 0) + (nitro ? 0.045 : 0));
+      e.gain.gain.setTargetAtTime(targetGain, now, 0.06);
+      e.noiseGain.gain.setTargetAtTime((this.sfxOn ? 1 : 0) * (0.008 + sr * 0.024 + (nitro ? 0.02 : 0)), now, 0.08);
+      e.noiseFilter.frequency.setTargetAtTime(480 + sr * 720, now, 0.08);
+    } catch (err) { /* an audio call must never stop the race loop */ }
   }
 
   stopEngine() {
     if (!this.ctx || !this.engine) return;
     const now = this.ctx.currentTime;
-    this.engine.gain.gain.setTargetAtTime(0, now, 0.06);
-    this.engine.noiseGain.gain.setTargetAtTime(0, now, 0.06);
+    try {
+      this.engine.gain.gain.setTargetAtTime(0, now, 0.06);
+      this.engine.noiseGain.gain.setTargetAtTime(0, now, 0.06);
+    } catch (err) { /* ignore */ }
   }
 
   // ------------------------------------------------------------------ SFX helpers
   tone(type, f0, f1, dur, vol, opts = {}) {
-    if (!this.ctx || !this.sfxOn) return;
-    const ctx = this.ctx;
-    const t = ctx.currentTime + (opts.delay || 0);
-    const osc = ctx.createOscillator();
-    const g = ctx.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(f0, t);
-    if (f1 !== f0) osc.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(vol, t + (opts.attack || 0.006));
-    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    let node = osc;
-    if (opts.filter) {
-      const f = ctx.createBiquadFilter();
-      f.type = opts.filter; f.frequency.value = opts.filterFreq || 1000; f.Q.value = opts.q || 0.8;
-      node.connect(f); node = f;
-    }
-    node.connect(g); g.connect(this.sfxBus);
-    osc.start(t); osc.stop(t + dur + 0.03);
+    if (!this.ctx || !this.sfxOn || this.ctx.state === 'closed') return;
+    // Web Audio rejects non-finite or non-positive ramp values; drop such a sound instead of throwing.
+    const delay = opts.delay || 0;
+    const attack = opts.attack || 0.006;
+    if (!(f0 > 0) || !(f1 > 0) || !(dur > 0) || !(vol > 0) || !Number.isFinite(delay) || !Number.isFinite(attack)) return;
+    try {
+      const ctx = this.ctx;
+      const t = ctx.currentTime + delay;
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(f0, t);
+      if (f1 !== f0) osc.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(vol, t + attack);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      let node = osc;
+      if (opts.filter) {
+        const f = ctx.createBiquadFilter();
+        f.type = opts.filter; f.frequency.value = opts.filterFreq || 1000; f.Q.value = opts.q || 0.8;
+        node.connect(f); node = f;
+      }
+      node.connect(g); g.connect(this.sfxBus);
+      osc.start(t); osc.stop(t + dur + 0.03);
+    } catch (err) { /* a failed sound effect must never break the game */ }
   }
 
   noise(dur, vol, opts = {}) {
-    if (!this.ctx || !this.sfxOn) return;
-    const ctx = this.ctx;
-    const t = ctx.currentTime + (opts.delay || 0);
-    const src = ctx.createBufferSource();
-    src.buffer = this.noiseBuf;
-    const f = ctx.createBiquadFilter();
-    f.type = opts.type || 'lowpass';
-    f.frequency.setValueAtTime(opts.f0 || 1200, t);
-    if (opts.f1) f.frequency.exponentialRampToValueAtTime(Math.max(40, opts.f1), t + dur);
-    f.Q.value = opts.q || 0.8;
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(vol, t + (opts.attack || 0.004));
-    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    src.connect(f); f.connect(g); g.connect(this.sfxBus);
-    src.start(t, Math.random()); src.stop(t + dur + 0.03);
+    if (!this.ctx || !this.sfxOn || this.ctx.state === 'closed') return;
+    const delay = opts.delay || 0;
+    const attack = opts.attack || 0.004;
+    if (!(dur > 0) || !(vol > 0) || !Number.isFinite(delay) || !Number.isFinite(attack)) return;
+    try {
+      const ctx = this.ctx;
+      const t = ctx.currentTime + delay;
+      const src = ctx.createBufferSource();
+      src.buffer = this.noiseBuf;
+      const f = ctx.createBiquadFilter();
+      f.type = opts.type || 'lowpass';
+      f.frequency.setValueAtTime(opts.f0 || 1200, t);
+      if (opts.f1) f.frequency.exponentialRampToValueAtTime(Math.max(40, opts.f1), t + dur);
+      f.Q.value = opts.q || 0.8;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(vol, t + attack);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      src.connect(f); f.connect(g); g.connect(this.sfxBus);
+      src.start(t, Math.random()); src.stop(t + dur + 0.03);
+    } catch (err) { /* a failed sound effect must never break the game */ }
   }
 
   // ------------------------------------------------------------------ SFX API

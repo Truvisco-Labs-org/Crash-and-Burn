@@ -8,6 +8,7 @@ const MAX_TRACERS = 56;
 const MAX_BEAMS = 12;
 const MAX_RINGS = 16;
 const MAX_FLASHES = 4;
+const MAX_SOFT_PARTICLES = 720;
 
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 
@@ -71,6 +72,10 @@ export class Effects {
           vec2 c = gl_PointCoord - 0.5;
           float d = length(c);
           float a = smoothstep(0.5, 0.06, d);
+          // Procedural angular breakup so sparks and embers are not plain discs.
+          float ang = atan(c.y, c.x);
+          float streak = 0.82 + 0.18 * sin(ang * 5.0 + vColor.r * 19.0 + d * 14.0);
+          a *= streak;
           if (a * vColor.a < 0.004) discard;
           gl_FragColor = vec4(vColor.rgb, vColor.a * a);
         }
@@ -80,6 +85,82 @@ export class Effects {
     this.points.frustumCulled = false;
     this.points.renderOrder = 8;
     scene.add(this.points);
+
+    // ---------- Soft particles (smoke, tire spray, dust): normal blending, lit-looking puffs
+    this.spx = new Float32Array(MAX_SOFT_PARTICLES);
+    this.spy = new Float32Array(MAX_SOFT_PARTICLES);
+    this.spz = new Float32Array(MAX_SOFT_PARTICLES);
+    this.svx = new Float32Array(MAX_SOFT_PARTICLES);
+    this.svy = new Float32Array(MAX_SOFT_PARTICLES);
+    this.svz = new Float32Array(MAX_SOFT_PARTICLES);
+    this.slife = new Float32Array(MAX_SOFT_PARTICLES);
+    this.smaxLife = new Float32Array(MAX_SOFT_PARTICLES);
+    this.ssize0 = new Float32Array(MAX_SOFT_PARTICLES);
+    this.ssize1 = new Float32Array(MAX_SOFT_PARTICLES);
+    this.sgrav = new Float32Array(MAX_SOFT_PARTICLES);
+    this.sdrag = new Float32Array(MAX_SOFT_PARTICLES);
+    this.scr = new Float32Array(MAX_SOFT_PARTICLES);
+    this.scg = new Float32Array(MAX_SOFT_PARTICLES);
+    this.scb = new Float32Array(MAX_SOFT_PARTICLES);
+    this.sca = new Float32Array(MAX_SOFT_PARTICLES);
+    this.softCursor = 0;
+    const sgeo = new THREE.BufferGeometry();
+    this.sPos = new THREE.BufferAttribute(new Float32Array(MAX_SOFT_PARTICLES * 3), 3).setUsage(THREE.DynamicDrawUsage);
+    this.sCol = new THREE.BufferAttribute(new Float32Array(MAX_SOFT_PARTICLES * 4), 4).setUsage(THREE.DynamicDrawUsage);
+    this.sSize = new THREE.BufferAttribute(new Float32Array(MAX_SOFT_PARTICLES), 1).setUsage(THREE.DynamicDrawUsage);
+    sgeo.setAttribute('position', this.sPos);
+    sgeo.setAttribute('aColor', this.sCol);
+    sgeo.setAttribute('aSize', this.sSize);
+    sgeo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 100000);
+    this.softMat = new THREE.ShaderMaterial({
+      uniforms: { uScale: { value: 520 } },
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.NormalBlending,
+      vertexShader: /* glsl */`
+        attribute vec4 aColor;
+        attribute float aSize;
+        uniform float uScale;
+        varying vec4 vColor;
+        varying float vSpin;
+        void main() {
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = clamp(aSize * uScale / max(0.6, -mv.z), 0.0, 220.0);
+          gl_Position = projectionMatrix * mv;
+          vColor = aColor;
+          vSpin = position.x * 3.1 + position.z * 1.7;
+        }
+      `,
+      fragmentShader: /* glsl */`
+        varying vec4 vColor;
+        varying float vSpin;
+        float sh(vec2 p) {
+          p = fract(p * vec2(123.34, 456.21));
+          p += dot(p, p + 45.32);
+          return fract(p.x * p.y);
+        }
+        float sn(vec2 p) {
+          vec2 i = floor(p); vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(mix(sh(i), sh(i + vec2(1.0, 0.0)), f.x), mix(sh(i + vec2(0.0, 1.0)), sh(i + vec2(1.0, 1.0)), f.x), f.y);
+        }
+        void main() {
+          vec2 c = gl_PointCoord - 0.5;
+          float d = length(c);
+          float puff = smoothstep(0.5, 0.08, d);
+          // Procedural cloud breakup inside each puff.
+          vec2 q = gl_PointCoord * 4.0 + vec2(vSpin, vSpin * 0.6);
+          float n = 0.55 + 0.45 * (sn(q) * 0.65 + sn(q * 2.1 + 3.7) * 0.35);
+          float a = puff * n * vColor.a;
+          if (a < 0.004) discard;
+          gl_FragColor = vec4(vColor.rgb, a);
+        }
+      `,
+    });
+    this.softPoints = new THREE.Points(sgeo, this.softMat);
+    this.softPoints.frustumCulled = false;
+    this.softPoints.renderOrder = 4;
+    scene.add(this.softPoints);
 
     // ---------- Tracers
     this.tracers = [];
@@ -153,6 +234,44 @@ export class Effects {
     this.grav[i] = gravity; this.drag[i] = drag;
     this.pr[i] = color.r * brightness; this.pg[i] = color.g * brightness; this.pb[i] = color.b * brightness;
     this.pa[i] = alpha;
+  }
+
+  _emitSoft(x, y, z, vx, vy, vz, life, s0, s1, color, brightness, gravity, drag, alpha = 1) {
+    const i = this.softCursor;
+    this.softCursor = (this.softCursor + 1) % MAX_SOFT_PARTICLES;
+    this.spx[i] = x; this.spy[i] = y; this.spz[i] = z;
+    this.svx[i] = vx; this.svy[i] = vy; this.svz[i] = vz;
+    this.slife[i] = life; this.smaxLife[i] = life;
+    this.ssize0[i] = s0; this.ssize1[i] = s1;
+    this.sgrav[i] = gravity; this.sdrag[i] = drag;
+    this.scr[i] = color.r * brightness; this.scg[i] = color.g * brightness; this.scb[i] = color.b * brightness;
+    this.sca[i] = alpha;
+  }
+
+  // Wheel spray / roost: water, ice dust or mud thrown up behind the tires.
+  spray(pos, vel, color = '#cfeaff', count = 5, power = 1) {
+    const c = new THREE.Color(color);
+    for (let k = 0; k < count; k++) {
+      this._emitSoft(
+        pos.x + (Math.random() - 0.5) * 1.6, pos.y + Math.random() * 0.3, pos.z + (Math.random() - 0.5) * 1.2,
+        vel.x + (Math.random() - 0.5) * 3.2 * power, 1.4 + Math.random() * 2.6 * power, vel.z + (Math.random() - 0.5) * 3.2 * power,
+        0.4 + Math.random() * 0.5, 0.3 + Math.random() * 0.25, 1.3 + Math.random() * 1.4 * power,
+        c, 0.55, -5.5, 1.5, 0.42,
+      );
+    }
+  }
+
+  // Dark tire / damage smoke puffs.
+  smoke(pos, vel, color = '#8b9099', count = 4, size = 1) {
+    const c = new THREE.Color(color);
+    for (let k = 0; k < count; k++) {
+      this._emitSoft(
+        pos.x + (Math.random() - 0.5) * 1.2, pos.y + Math.random() * 0.4, pos.z + (Math.random() - 0.5) * 1.2,
+        vel.x + (Math.random() - 0.5) * 2.0, 0.8 + Math.random() * 1.6, vel.z + (Math.random() - 0.5) * 2.0,
+        0.6 + Math.random() * 0.7, 0.5 * size, 2.2 * size + Math.random(),
+        c, 0.5, 0.6, 1.2, 0.4,
+      );
+    }
   }
 
   // Generic particle burst. pos is a Vector3.
@@ -296,6 +415,7 @@ export class Effects {
     if (camera) {
       const f = camera.projectionMatrix.elements[5];
       this.pointMat.uniforms.uScale.value = this.viewportH * 0.5 * f;
+      this.softMat.uniforms.uScale.value = this.viewportH * 0.5 * f;
     }
 
     // Particles.
@@ -326,6 +446,37 @@ export class Effects {
     this.aPos.needsUpdate = true;
     this.aCol.needsUpdate = true;
     this.aSize.needsUpdate = true;
+
+    // Soft particles.
+    const sPosArr = this.sPos.array;
+    const sColArr = this.sCol.array;
+    const sSizeArr = this.sSize.array;
+    for (let i = 0; i < MAX_SOFT_PARTICLES; i++) {
+      const i3 = i * 3, i4 = i * 4;
+      if (this.slife[i] > 0) {
+        this.slife[i] -= dt;
+        const t = Math.max(0, this.slife[i] / this.smaxLife[i]);
+        const dragF = Math.max(0, 1 - this.sdrag[i] * dt);
+        this.svx[i] *= dragF;
+        this.svy[i] = this.svy[i] * dragF + this.sgrav[i] * dt;
+        this.svz[i] *= dragF;
+        this.spx[i] += this.svx[i] * dt;
+        this.spy[i] += this.svy[i] * dt;
+        this.spz[i] += this.svz[i] * dt;
+        const grow = 1 - t;
+        const sz = this.ssize0[i] + (this.ssize1[i] - this.ssize0[i]) * grow;
+        sPosArr[i3] = this.spx[i]; sPosArr[i3 + 1] = this.spy[i]; sPosArr[i3 + 2] = this.spz[i];
+        sColArr[i4] = this.scr[i]; sColArr[i4 + 1] = this.scg[i]; sColArr[i4 + 2] = this.scb[i];
+        sColArr[i4 + 3] = this.sca[i] * Math.min(1, t * 2.6) * (0.3 + 0.7 * t);
+        sSizeArr[i] = sz;
+      } else {
+        sColArr[i4 + 3] = 0;
+        sSizeArr[i] = 0;
+      }
+    }
+    this.sPos.needsUpdate = true;
+    this.sCol.needsUpdate = true;
+    this.sSize.needsUpdate = true;
 
     // Tracers.
     const tp = this.tPos.array, tc = this.tCol.array;
@@ -400,9 +551,12 @@ export class Effects {
     for (const r of this.rings) this.scene.remove(r.mesh);
     for (const f of this.flashes) this.scene.remove(f.light);
     this.scene.remove(this.points);
+    this.scene.remove(this.softPoints);
     this.scene.remove(this.tracerLines);
     this.points.geometry.dispose();
     this.pointMat.dispose();
+    this.softPoints.geometry.dispose();
+    this.softMat.dispose();
     this.tracerLines.geometry.dispose();
     this.tracerLines.material.dispose();
   }

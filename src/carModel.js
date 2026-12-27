@@ -6,6 +6,7 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { getVehicleTextures, makeDoorRoundel } from './worldArt.js';
+import { mergeRigidParts } from './gfx/batches.js';
 
 const DRIVER_NUMBERS = { fang: 1, druger: 2, tasman: 3, max: 4, klaw: 5, rocker: 6 };
 
@@ -626,10 +627,13 @@ export function createCarModel(driver, opts = {}) {
   flames.visible = false;
   group.add(flames);
 
-  // --- Soft shadow blob + underglow.
+  // Solid parts cast and receive the soft sun shadows; glowing/additive parts do not.
+  enableMeshShadows(group);
+
+  // --- Contact occlusion blob (stays under the car on top of the real shadows) + underglow.
   const shadowPlane = new THREE.Mesh(
     new THREE.PlaneGeometry(W + 2.0, L + 1.9),
-    new THREE.MeshBasicMaterial({ map: radialTexture(true), transparent: true, depthWrite: false, opacity: 0.72 }),
+    new THREE.MeshBasicMaterial({ map: radialTexture(true), transparent: true, depthWrite: false, opacity: 0.58 }),
   );
   shadowPlane.rotation.x = -Math.PI / 2;
   shadowPlane.position.y = 0.025;
@@ -648,6 +652,24 @@ export function createCarModel(driver, opts = {}) {
     group.add(underglow);
   }
 
+  // ---- Static batching + LOD compile -------------------------------------
+  // The rigid body collapses to one mesh per finish (about 90 parts -> 21) and
+  // each wheel merges its tyre, rim and brake meshes by material.
+  const bodyMerge = mergeRigidParts(body);
+  let wheelMeshesBefore = 0;
+  let wheelMeshesAfter = 0;
+  for (const w of wheels) {
+    const before = countMeshes(w.mesh);
+    mergeRigidParts(w.mesh);
+    wheelMeshesBefore += before;
+    wheelMeshesAfter += countMeshes(w.mesh);
+  }
+  // Low-detail proxy for distant rivals (see setCarLOD and gfx/impostors.js).
+  const low = buildCarLowLod(cfg, M, L, W, defs, bodyMesh.geometry);
+  low.visible = false;
+  group.add(low);
+  const highParts = group.children.filter((c) => c !== low);
+
   return {
     group,
     body,
@@ -662,11 +684,87 @@ export function createCarModel(driver, opts = {}) {
     length: L,
     width: W,
     wheelX,
+    low,
+    highParts,
+    lodTier: 'high',
+    flamesActive: false,
+    impostor: null,
+    batchStats: { bodyBefore: bodyMerge.before, bodyAfter: bodyMerge.after, wheelsBefore: wheelMeshesBefore, wheelsAfter: wheelMeshesAfter },
   };
+}
+
+function countMeshes(root) {
+  let n = 0;
+  root.traverse((o) => { if (o.isMesh) n++; });
+  return n;
+}
+
+// Low-detail proxy: the same extruded hull with one canopy block, one wing, a tail
+// bar and four 10-sided wheels (about 600 triangles, 7 meshes).
+function buildCarLowLod(cfg, M, L, W, defs, hullGeo) {
+  const low = new THREE.Group();
+  low.name = 'car-lod-low';
+  // Own copy of the hull: the full-detail merge disposes the original mesh geometry.
+  const hull = new THREE.Mesh(hullGeo.clone(), M.paint);
+  hull.castShadow = true;
+  hull.receiveShadow = true;
+  low.add(hull);
+  const roofZ = (cfg.glass.roof[0] + cfg.glass.cowl[0]) / 2;
+  const canopy = new THREE.Mesh(new RoundedBoxGeometry(W * 0.66, 0.44, Math.abs(cfg.glass.cowl[0] - cfg.glass.roof[0]) + 0.5, 1, 0.06), M.glass);
+  canopy.position.set(0, cfg.glass.roof[1] - 0.14, roofZ);
+  low.add(canopy);
+  const wing = new THREE.Mesh(new THREE.BoxGeometry(W * 0.92, 0.09, 0.5), M.carbon);
+  wing.position.set(0, 1.4, -L / 2 + 0.2);
+  low.add(wing);
+  const geos = new Map();
+  for (const d of defs) {
+    const key = `${d.r}:${d.front ? 1 : 0}`;
+    if (!geos.has(key)) {
+      const g = new THREE.CylinderGeometry(d.r, d.r, 0.46, 10, 1);
+      g.rotateZ(Math.PI / 2);
+      geos.set(key, g);
+    }
+    const wheel = new THREE.Mesh(geos.get(key), M.rubber);
+    wheel.position.set(d.x, d.r, d.z);
+    wheel.castShadow = true;
+    low.add(wheel);
+  }
+  const tail = new THREE.Mesh(new THREE.BoxGeometry(W * 0.72, 0.1, 0.08), M.tailMat);
+  tail.position.set(0, cfg.profile[cfg.profile.length - 2][1] - 0.05, -L / 2 - 0.03);
+  low.add(tail);
+  return low;
+}
+
+// Switch a car or drone model between its detail tiers: 'high' (full model),
+// 'low' (proxy) and 'impostor' (single billboard quad, when one is attached).
+export function setCarLOD(model, tier) {
+  if (!model || !model.highParts || model.lodTier === tier) return;
+  model.lodTier = tier;
+  const high = tier === 'high';
+  for (const part of model.highParts) {
+    if (part === model.flames) part.visible = high && Boolean(model.flamesActive);
+    else part.visible = high;
+  }
+  if (model.low) model.low.visible = tier === 'low';
+  if (model.impostor) model.impostor.visible = tier === 'impostor';
+  model.group.userData.lodTier = tier;
 }
 
 function rWindowRear(cfg) {
   return cfg.profile[6][0];
+}
+
+// Mark opaque meshes in a model group as shadow casters/receivers. Additive glows,
+// flames, decals and transparent planes stay out of the shadow pass.
+function enableMeshShadows(root) {
+  root.traverse((o) => {
+    if (!o.isMesh || !o.material) return;
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    const skip = mats.some((m) => m.transparent || m.blending === THREE.AdditiveBlending || m.depthWrite === false);
+    if (skip) return;
+    o.castShadow = true;
+    o.receiveShadow = true;
+  });
 }
 
 function addWing(body, opts) {
@@ -691,6 +789,7 @@ export function disposeModelGroup(group) {
     if (o.geometry) geos.add(o.geometry);
     if (!o.material) return;
     for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
+      if (m.userData && m.userData.shared) continue; // impostor atlas material is owned by the race
       mats.add(m);
       for (const k of MAP_KEYS) {
         const t = m[k];
@@ -714,7 +813,8 @@ export function animateCarWheels(model, speed, dt, steer = 0) {
 }
 
 export function setCarFlames(model, active, nitro = false, strength = 1) {
-  model.flames.visible = active;
+  model.flamesActive = active;
+  model.flames.visible = active && (model.lodTier || 'high') === 'high';
   if (!active) return;
   const colorHex = nitro ? '#4fd6ff' : (model.driver.color2 || '#ffb347');
   model.flameMatOuter.color.set(colorHex).multiplyScalar(nitro ? 1.45 : 1.0);
@@ -800,5 +900,41 @@ export function createDroneModel(index = 0) {
   glow.rotation.x = -Math.PI / 2;
   glow.position.y = 0.04;
   group.add(glow);
-  return { group, body, wheels, beaconMat, index };
+  enableMeshShadows(group);
+  // Same static batching and LOD tiers as the cars: merge the rigid body and
+  // wheel parts by material, and add a 6-mesh proxy for distant drones.
+  mergeRigidParts(body);
+  for (const w of wheels) mergeRigidParts(w.mesh);
+  const low = buildDroneLowLod(yellow, dark, beaconMat);
+  low.visible = false;
+  group.add(low);
+  const highParts = group.children.filter((c) => c !== low);
+  return { group, body, wheels, beaconMat, index, low, highParts, lodTier: 'high', flamesActive: false, impostor: null };
+}
+
+function buildDroneLowLod(yellow, dark, beaconMat) {
+  const low = new THREE.Group();
+  low.name = 'drone-lod-low';
+  const hull = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.9, 3.5), yellow);
+  hull.position.y = 0.85;
+  hull.castShadow = true;
+  low.add(hull);
+  const top = new THREE.Mesh(new THREE.BoxGeometry(1.65, 0.62, 1.35), dark);
+  top.position.set(0, 1.42, -0.35);
+  top.castShadow = true;
+  low.add(top);
+  const bar = new THREE.Mesh(new THREE.BoxGeometry(1.3, 0.16, 0.26), beaconMat);
+  bar.position.set(0, 1.82, -0.35);
+  low.add(bar);
+  const wheelGeo = new THREE.CylinderGeometry(0.48, 0.48, 0.44, 10, 1);
+  wheelGeo.rotateZ(Math.PI / 2);
+  for (const side of [-1, 1]) {
+    for (const z of [1.15, -1.15]) {
+      const w = new THREE.Mesh(wheelGeo, dark);
+      w.position.set(side * 1.16, 0.48, z);
+      w.castShadow = true;
+      low.add(w);
+    }
+  }
+  return low;
 }

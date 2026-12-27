@@ -13,14 +13,13 @@ import '@fontsource/share-tech-mono/400.css';
 import './styles.css';
 
 import * as THREE from 'three';
-import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { PostFX } from './gfx/post.js';
+import { PlanarReflection } from './gfx/reflection.js';
+import { getHdriEnvironment } from './gfx/skyEnv.js';
 
 import {
-  DRIVERS, DRIVER_MAP, CIRCUITS, WEAPON_DEFS, SURFACES, UPGRADE_CATEGORIES, UPGRADE_MAP,
+  DRIVERS, DRIVER_MAP, CIRCUITS, SURFACES, UPGRADE_CATEGORIES, UPGRADE_MAP,
   DEFAULT_UPGRADES, SCORING, POSITION_POINTS, POSITION_MONEY, DISPLAY_SPEED_FACTOR,
   getTrackInfo, getOrdinal, formatTime, formatMoney, computePlayerStats, circuitMoneyMultiplier,
   isCircuitUnlocked,
@@ -154,26 +153,44 @@ const state = {
 };
 
 let renderer = null;
-let composer = null;
-let renderPass = null;
-let bloomPass = null;
+let postfx = null;
 let envMap = null;
 let showroom = null;
+let planarRace = null;
+let planarShow = null;
+let raceReflUniforms = null;
+let showReflUniforms = null;
+let sssUniforms = null;
+let hdriEnv = null;
+const _planePoint = new THREE.Vector3();
+const _planeNormal = new THREE.Vector3();
+const _sunWorld = new THREE.Vector3();
+const _sunNdc = new THREE.Vector3();
+const _camFwd = new THREE.Vector3();
 
 // ------------------------------------------------------------------ Audio unlock
 function ensureAudio() {
   try {
-    if (!audio.ctx) {
+    if (!audio.ctx || audio.ctx.state === 'closed') {
       audio.init();
-      audio.setSettings({ music: save.settings.music, sfx: save.settings.sfx });
+      if (audio.ctx) audio.setSettings({ music: save.settings.music, sfx: save.settings.sfx });
+    } else {
+      audio.resume();
     }
-    if (audio.ctx && audio.ctx.state === 'suspended') audio.resume();
   } catch (err) {
     console.warn('Audio unavailable', err);
   }
 }
 document.addEventListener('pointerdown', ensureAudio, { capture: true });
 document.addEventListener('keydown', ensureAudio, { capture: true });
+// A hidden tab, lost focus or a restored page can suspend or interrupt audio. This only wakes an
+// existing context: audio is never created before the first user gesture.
+function wakeAudio() {
+  try { if (audio.ctx) audio.resume(); } catch (err) { /* ignore */ }
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) wakeAudio(); });
+window.addEventListener('focus', wakeAudio);
+window.addEventListener('pageshow', wakeAudio);
 
 // ------------------------------------------------------------------ Renderer
 function initRenderer() {
@@ -182,6 +199,12 @@ function initRenderer() {
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.05;
+  // Soft variance shadow maps for the sun (race) and the showroom spotlights.
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.VSMShadowMap;
+  // Frame totals: info accumulates across shadow, reflection, scene and post passes, and resets
+  // once per frame in frame(). Used by window.__cnb.gfx().stats and the playtest budgets.
+  renderer.info.autoReset = false;
 
   const pmrem = new THREE.PMREMGenerator(renderer);
   const room = new RoomEnvironment();
@@ -189,14 +212,22 @@ function initRenderer() {
   room.dispose?.();
   pmrem.dispose();
 
-  showroom = new Showroom(envMap, createCarEnvMap(renderer));
+  // Planar mirror targets: wet race road (local road plane) and the showroom floor.
+  planarRace = new PlanarReflection(renderer, { width: 1024, height: 576 });
+  planarShow = new PlanarReflection(renderer, { width: 1024, height: 576 });
+  raceReflUniforms = planarRace.uniforms;
+  showReflUniforms = planarShow.uniforms;
+  sssUniforms = {
+    uSssSunDir: { value: new THREE.Vector3(0, 1, 0) },
+    uSssSunColor: { value: new THREE.Color(0, 0, 0) },
+    uSssTime: { value: 0 },
+  };
 
-  composer = new EffectComposer(renderer);
-  renderPass = new RenderPass(showroom.scene, showroom.camera);
-  composer.addPass(renderPass);
-  bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.26, 0.4, 1.12);
-  composer.addPass(bloomPass);
-  composer.addPass(new OutputPass());
+  postfx = new PostFX(renderer);
+  showroom = new Showroom(envMap, createCarEnvMap(renderer), {
+    reflectionUniforms: showReflUniforms,
+    highQuality: state.quality !== 'performance',
+  });
 
   applyQuality(true);
   window.addEventListener('resize', onResize);
@@ -204,10 +235,20 @@ function initRenderer() {
 
 function applyQuality(doResize = true) {
   state.quality = save.settings.quality === 'performance' ? 'performance' : 'high';
-  const pr = state.quality === 'high' ? Math.min(window.devicePixelRatio || 1, 1.6) : 1;
+  // The high pipeline (FXAA, SSAO, bloom, motion blur, reflection, VSM shadows) is fill-rate heavy,
+  // so its internal resolution is capped below the old 1.6 cap to stay smooth on laptop GPUs.
+  const pr = state.quality === 'high' ? Math.min(window.devicePixelRatio || 1, 1.25) : 1;
   renderer.setPixelRatio(pr);
-  if (composer) composer.setPixelRatio(pr);
-  if (bloomPass) bloomPass.enabled = state.quality === 'high';
+  if (postfx) {
+    postfx.setPixelRatio(pr);
+    postfx.setQuality(state.quality);
+  }
+  // Mirror terms in the patched road / floor shaders follow the same switch as the
+  // mirror passes: in performance mode no target is rendered, so the terms are off.
+  if (raceReflUniforms) raceReflUniforms.uReflectionOn.value = state.quality === 'high' ? 1 : 0;
+  if (showReflUniforms) showReflUniforms.uReflectionOn.value = state.quality === 'high' ? 1 : 0;
+  if (showroom) showroom.setQuality(state.quality === 'high');
+  if (state.race?.world?.setQuality) state.race.world.setQuality(state.quality === 'high');
   renderer.toneMappingExposure = state.quality === 'high' ? 1.05 : 1.14;
   if (doResize) onResize();
 }
@@ -216,20 +257,86 @@ function onResize() {
   const w = window.innerWidth;
   const h = window.innerHeight;
   if (renderer) renderer.setSize(w, h, false);
-  if (composer) composer.setSize(w, h);
+  if (postfx) postfx.setSize(w, h);
+  const pr = renderer ? renderer.getPixelRatio() : 1;
+  const rw = Math.min(1152, w * pr * 0.5);
+  const rh = Math.min(720, h * pr * 0.5);
+  if (planarRace) planarRace.setSize(rw, rh);
+  if (planarShow) planarShow.setSize(rw, rh);
   if (showroom) showroom.resize(w / h);
   if (state.race) state.race.resize(w, h);
 }
 
-function renderActive(scene, camera, usePost = false) {
-  // Bloom is tuned for the HDR race scenes. The showroom is lit with close spotlights
-  // and reads better with a direct linear-to-screen render.
-  if (usePost && state.quality === 'high' && composer && renderPass) {
-    renderPass.scene = scene;
-    renderPass.camera = camera;
-    composer.render();
-  } else if (renderer) {
-    renderer.render(scene, camera);
+// One HDR equirectangular sky per circuit, baked once from the theme's sky palette
+// and filtered to a PMREM environment map for reflections and image-based lights.
+function getRaceEnv(circuit) {
+  if (!hdriEnv || hdriEnv.circuitId !== circuit.id) {
+    const entry = getHdriEnvironment(renderer, circuit);
+    hdriEnv = { circuitId: circuit.id, tex: entry.tex };
+  }
+  return hdriEnv.tex;
+}
+
+// Screen-space sun position and intensity for the volumetric light shafts pass.
+function computeSunShaft(race) {
+  const shaft = race.world?.sunShaft;
+  if (!shaft) return null;
+  const cam = race.camera;
+  cam.updateMatrixWorld();
+  cam.getWorldDirection(_camFwd);
+  const facing = _camFwd.dot(shaft.dir);
+  if (facing <= 0.02) return null;
+  _sunWorld.copy(cam.position).addScaledVector(shaft.dir, 1500);
+  _sunNdc.copy(_sunWorld).project(cam);
+  if (_sunNdc.z > 1 || _sunNdc.z < -1) return null;
+  const x = _sunNdc.x, y = _sunNdc.y;
+  if (Math.abs(x) > 1.25 || Math.abs(y) > 1.25) return null;
+  const off = Math.max(Math.abs(x), Math.abs(y));
+  const edge = 1 - clamp((off - 0.55) / 0.7, 0, 1);
+  const intensity = shaft.strength * edge * clamp(facing * 1.6, 0, 1);
+  if (intensity < 0.02) return null;
+  return { uv: [x * 0.5 + 0.5, y * 0.5 + 0.5], intensity, color: shaft.color.toArray() };
+}
+
+// Render the active 3D scene: planar mirror pass first, then either the full post
+// pipeline (high: SSAO, sun shafts, bloom, motion blur, ACES, colour grade) or a
+// direct render (performance).
+function renderWorld(dt, time) {
+  const race = state.race;
+  const screen = state.screen;
+  const high = state.quality === 'high';
+  if (race && (screen === 'race' || screen === 'results')) {
+    if (high && planarRace) {
+      const f = race.track.frameAt(race.player.s);
+      _planePoint.copy(f.pos).addScaledVector(f.up, 0.06);
+      _planeNormal.copy(f.up);
+      planarRace.render(_planePoint, _planeNormal, race.scene, race.camera, race.world.reflectionHide || []);
+    }
+    if (high && postfx) {
+      const p = race.player;
+      const speedRatio = clamp(p.speed / race.stats.topSpeed, 0, 1.4);
+      const active = screen === 'race' && !state.paused && !race.paused;
+      const blur = active ? clamp((speedRatio - 0.42) * 0.28, 0, 0.2) + (race.nitroActive ? 0.22 : 0) : 0;
+      postfx.render(race.scene, race.camera, 'race', {
+        time, dt,
+        grade: race.circuit.theme,
+        sun: computeSunShaft(race),
+        motionBlur: active ? blur : 0,
+      });
+    } else if (renderer) {
+      renderer.render(race.scene, race.camera);
+    }
+  } else if (showroom) {
+    if (high && planarShow) {
+      _planePoint.set(0, -0.02, 0);
+      _planeNormal.set(0, 1, 0);
+      planarShow.render(_planePoint, _planeNormal, showroom.scene, showroom.camera, showroom.reflectionHide || []);
+    }
+    if (high && postfx) {
+      postfx.render(showroom.scene, showroom.camera, 'showroom', { time, dt, grade: 'showroom', motionBlur: 0 });
+    } else if (renderer) {
+      renderer.render(showroom.scene, showroom.camera);
+    }
   }
 }
 
@@ -801,8 +908,12 @@ function startRace() {
       championId: b.championId,
       record: b.record,
       audio,
+      renderer,
       viewMode: state.viewMode,
-      envMap,
+      envMap: getRaceEnv(b.circuit),
+      reflectionUniforms: raceReflUniforms,
+      sssUniforms,
+      highQuality: state.quality === 'high',
       aspect: window.innerWidth / window.innerHeight,
       viewportHeight: window.innerHeight,
       onFinish: handleRaceFinish,
@@ -1554,6 +1665,7 @@ let simTime = 0;
 
 function frame(now) {
   requestAnimationFrame(frame);
+  if (renderer) renderer.info.reset();
   const dt = Math.min(0.05, Math.max(0.001, (now - lastT) / 1000));
   lastT = now;
   simTime += dt;
@@ -1561,10 +1673,10 @@ function frame(now) {
   const screen = state.screen;
   if (race && (screen === 'race' || screen === 'results')) {
     if (screen === 'race' && !state.paused && !race.paused) race.update(dt, simTime);
-    renderActive(race.scene, race.camera, true);
+    renderWorld(dt, simTime);
   } else if (showroom) {
     showroom.update(dt, simTime);
-    renderActive(showroom.scene, showroom.camera);
+    renderWorld(dt, simTime);
   }
 }
 
@@ -1598,6 +1710,15 @@ function boot() {
     state,
     getSave: () => save,
     audio,
+    renderer,
+    gfx: () => ({
+      stats: renderer ? { render: { ...renderer.info.render }, memory: { ...renderer.info.memory }, programs: renderer.info.programs?.length ?? 0 } : null,
+      quality: state.quality,
+      shadows: renderer?.shadowMap?.enabled ? renderer.shadowMap.type : 'off',
+      passes: state.quality === 'high' && postfx ? postfx.composer.passes.filter((p) => p.enabled).map((p) => p.constructor.name) : [],
+      hdri: Boolean(hdriEnv),
+      planarRace: Boolean(planarRace), planarShow: Boolean(planarShow),
+    }),
   };
 }
 

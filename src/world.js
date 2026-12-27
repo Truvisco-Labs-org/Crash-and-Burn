@@ -4,11 +4,16 @@
 import * as THREE from 'three';
 import { GROUND_Y, createRoadTextures, createGroundTextures, createBarrierTextures, makeCheckerTexture, createWindowTextures, makePaintTexture, makeContainerTexture, makeRockTexture, makeSignMaterial, makeBillboardMaterial, makeParticleTexture, mulberry32, hashString } from './worldArt.js';
 import { frameBasis } from './track.js';
+import { createNoiseTexture, GLSL_NOISE } from './gfx/noise.js';
+import { patchPlanarReflection, patchSubsurface } from './gfx/materials.js';
+import { batchStaticWorld } from './gfx/worldBatch.js';
 
 const UP = new THREE.Vector3(0, 1, 0);
+const _camDir = new THREE.Vector3();
+const _focus = new THREE.Vector3();
 export { GROUND_Y };
 
-const THEMES = {
+export const THEMES = {
   dusk: {
     sky: {
       top: '#0b0820', horizon: '#ff5a2c', bottom: '#2a1019', sun: '#ffd891', sunMul: 2.8,
@@ -129,7 +134,13 @@ function addInstances(scene, geometry, material, list, name = '') {
     mesh.setMatrixAt(i, dummy.matrix);
   });
   mesh.instanceMatrix.needsUpdate = true;
-  mesh.frustumCulled = false;
+  // Tight bounding sphere over every instance so frustum culling can drop the
+  // whole draw when none of its instances are on screen.
+  mesh.computeBoundingSphere();
+  mesh.frustumCulled = true;
+  // Far scenery (mountain rings, skyline) never enters the soft-shadow frustum.
+  if (!/mountain|skyline/.test(name)) mesh.castShadow = true;
+  mesh.receiveShadow = true;
   scene.add(mesh);
   return mesh;
 }
@@ -220,7 +231,7 @@ function disposeScene(scene) {
       const list = Array.isArray(obj.material) ? obj.material : [obj.material];
       list.forEach((m) => {
         mats.add(m);
-        for (const key of ['map', 'emissiveMap', 'alphaMap', 'normalMap', 'roughnessMap', 'metalnessMap', 'bumpMap']) {
+        for (const key of ['map', 'emissiveMap', 'alphaMap', 'normalMap', 'roughnessMap', 'metalnessMap', 'bumpMap', 'clearcoatNormalMap', 'aoMap']) {
           if (m[key]) texs.add(m[key]);
         }
         if (m.uniforms) {
@@ -231,7 +242,8 @@ function disposeScene(scene) {
       });
     }
   });
-  texs.forEach((t) => { try { t.dispose(); } catch (e) { /* noop */ } });
+  // Textures flagged shared (for example the module-level shaft noise) outlive a scene.
+  texs.forEach((t) => { if (t.userData && t.userData.shared) return; try { t.dispose(); } catch (e) { /* noop */ } });
   mats.forEach((m) => { try { m.dispose(); } catch (e) { /* noop */ } });
   geos.forEach((g) => { try { g.dispose(); } catch (e) { /* noop */ } });
 }
@@ -456,7 +468,7 @@ function surfaceMaterial(Ctor, surf, { normalScale = 0.8, roughness = 1.0, emiss
   });
 }
 
-function addRoad(scene, track, circuit, state) {
+function addRoad(scene, track, circuit, state, gfx = {}) {
   // Bake only the surfaces this circuit can use: asphalt plus its two surface zones.
   const surfaceKeys = ['asphalt', ...circuit.surfacePool];
   const tex = createRoadTextures(surfaceKeys);
@@ -493,9 +505,31 @@ function addRoad(scene, track, circuit, state) {
     steel: [THREE.MeshStandardMaterial, { normalScale: 0.9, metalness: 0.85, envMapIntensity: 1.2 }],
     glass: [THREE.MeshPhysicalMaterial, { normalScale: 0.7, metalness: 0.2, transparent: true, opacity: 0.62, envMapIntensity: 1.9, clearcoat: 1, clearcoatRoughness: 0.03, emissiveFromMap: '#155a6e', emissiveIntensity: 0.55 }],
   };
+  // Planar-reflection weights per road surface. Wetness comes from the baked
+  // roughness map, so mirror-smooth tracks and puddled asphalt catch the sky,
+  // neon and rivals while dry, rough tarmac stays mostly diffuse.
+  const reflectSpecs = {
+    asphalt: { strength: 0.46, wetMin: 0.08, wetLo: 0.1, wetHi: 0.55, fresnel: 0.78, distortion: 0.04, ripple: 0.012, puddle: 0.82 },
+    water: { strength: 0.82, wetMin: 0.72, wetLo: 0.2, wetHi: 0.8, fresnel: 0.55, distortion: 0.03, ripple: 0.02 },
+    mud: { strength: 0.42, wetMin: 0.15, wetLo: 0.35, wetHi: 0.85, fresnel: 0.6, distortion: 0.05, ripple: 0.016 },
+    ice: { strength: 0.62, wetMin: 0.55, wetLo: 0.3, wetHi: 0.85, fresnel: 0.5, distortion: 0.03, ripple: 0.008 },
+    oil: { strength: 0.72, wetMin: 0.7, wetLo: 0.35, wetHi: 0.9, fresnel: 0.5, distortion: 0.02, ripple: 0.006 },
+    steel: { strength: 0.45, wetMin: 0.35, wetLo: 0.35, wetHi: 0.9, fresnel: 0.55, distortion: 0.04, ripple: 0.004 },
+    glass: { strength: 0.78, wetMin: 0.72, wetLo: 0.2, wetHi: 0.75, fresnel: 0.5, distortion: 0.02, ripple: 0.006 },
+  };
+  // Translucent surfaces scatter sunlight through their thickness (SSS).
+  const sssSpecs = {
+    water: { color: [0.08, 0.62, 0.85], intensity: 0.55, power: 3.0, distortion: 0.5, wrap: 0.7, scale: 1.1 },
+    ice: { color: [0.45, 0.85, 1.0], intensity: 0.8, power: 2.4, distortion: 0.55, wrap: 0.8, scale: 1.0 },
+    glass: { color: [0.3, 0.85, 1.0], intensity: 0.55, power: 3.0, distortion: 0.5, wrap: 0.7, scale: 0.9 },
+  };
   const materials = {};
   for (const key of surfaceKeys) {
-    if (tex[key]) materials[key] = surfaceMaterial(materialSpecs[key][0], tex[key], materialSpecs[key][1]);
+    if (!tex[key]) continue;
+    const mat = surfaceMaterial(materialSpecs[key][0], tex[key], materialSpecs[key][1]);
+    if (gfx.reflectionUniforms && reflectSpecs[key]) patchPlanarReflection(mat, gfx.reflectionUniforms, reflectSpecs[key]);
+    if (gfx.sssUniforms && sssSpecs[key]) patchSubsurface(mat, gfx.sssUniforms, sssSpecs[key]);
+    materials[key] = mat;
   }
 
   for (const [type, B] of Object.entries(buckets)) {
@@ -508,6 +542,8 @@ function addRoad(scene, track, circuit, state) {
     const mesh = new THREE.Mesh(g, materials[type]);
     mesh.name = `road-${type}`;
     mesh.renderOrder = type === 'glass' || type === 'water' ? 1 : 0;
+    mesh.receiveShadow = true;
+    state.reflectMeshes.push(mesh);
     scene.add(mesh);
   }
 
@@ -544,7 +580,9 @@ function addRoad(scene, track, circuit, state) {
   const neonMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(circuit.accent).multiplyScalar(2.1), side: THREE.DoubleSide });
   const neonInnerMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(circuit.accent2).multiplyScalar(1.7), side: THREE.DoubleSide });
   for (const side of [-1, 1]) {
-    scene.add(new THREE.Mesh(barrierGeometry(track, side), barrierMat));
+    const wall = new THREE.Mesh(barrierGeometry(track, side), barrierMat);
+    wall.receiveShadow = true;
+    scene.add(wall);
     const strip = new THREE.Mesh(ribbonGeometry(track, side * (hw + 0.35) - 0.15, side * (hw + 0.35) + 0.15, 1.33, { uvScale: 8 }), neonMat);
     scene.add(strip);
     // Lower reflectors every few metres.
@@ -581,8 +619,92 @@ function addRoad(scene, track, circuit, state) {
   lineGeo.rotateX(-Math.PI / 2);
   const startLine = new THREE.Mesh(lineGeo, checkerMat);
   startLine.matrixAutoUpdate = false;
+  startLine.receiveShadow = true;
   frameBasis(startLine.matrix, f0).setPosition(f0.pos.clone().addScaledVector(f0.up, 0.075));
   scene.add(startLine);
+}
+
+// ---------------------------------------------------------------------------
+// Volumetric light shafts: additive cones with a procedural dust-noise shader
+// that fade toward the ground and at silhouette edges.
+// ---------------------------------------------------------------------------
+
+let shaftNoiseTexture = null;
+function getShaftNoise() {
+  if (!shaftNoiseTexture) {
+    shaftNoiseTexture = createNoiseTexture(256);
+    // Shared by the showroom and every race, so scene disposal must keep it alive.
+    shaftNoiseTexture.userData.shared = true;
+  }
+  return shaftNoiseTexture;
+}
+
+// Free the VSM shadow map and its blur target, and reset them so the next shadow
+// render allocates them at the new resolution.
+export function resizeShadowMap(light, size) {
+  const sh = light.shadow;
+  if (sh.mapSize.x === size && sh.mapSize.y === size) return;
+  sh.mapSize.set(size, size);
+  sh.map?.dispose(); sh.map = null;
+  sh.mapPass?.dispose(); sh.mapPass = null;
+}
+
+export function makeVolumetricShaft(color = '#ffe2b0', { height = 8, radiusTop = 0.32, radiusBottom = 2.6, opacity = 0.22 } = {}) {
+  // Truncated cone: a narrow top at the lamp that widens toward the open bottom.
+  const geo = new THREE.CylinderGeometry(radiusTop, radiusBottom, height, 24, 6, true);
+  geo.translate(0, -height / 2, 0);
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uColor: { value: new THREE.Color(color) },
+      uNoise: { value: getShaftNoise() },
+      uTime: { value: 0 },
+      uOpacity: { value: opacity },
+    },
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    fog: false,
+    vertexShader: /* glsl */`
+      varying vec2 vUv;
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+      void main() {
+        vUv = uv;
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        vWorldNormal = normalize(mat3(modelMatrix) * normal);
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: /* glsl */`
+      uniform vec3 uColor;
+      uniform sampler2D uNoise;
+      uniform float uTime;
+      uniform float uOpacity;
+      varying vec2 vUv;
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+      ${GLSL_NOISE}
+      void main() {
+        vec3 V = normalize(cameraPosition - vWorldPos);
+        float body = abs(dot(normalize(vWorldNormal), V));
+        // uv.y = 1 at the lamp apex, 0 at the open end.
+        float grad = smoothstep(0.0, 0.8, vUv.y) * (1.0 - 0.65 * smoothstep(0.88, 1.0, vUv.y));
+        float dist = length(cameraPosition - vWorldPos);
+        float farFade = 1.0 - smoothstep(45.0, 130.0, dist);
+        float dust = texture2D(uNoise, vec2(vUv.x * 3.0 + uTime * 0.018, vUv.y * 1.6 - uTime * 0.06)).r;
+        dust = 0.4 + 0.6 * dust;
+        float wisps = 0.55 + 0.45 * cnbFbm(vec2(vUv.x * 5.0, vUv.y * 2.5 - uTime * 0.12));
+        float a = pow(body, 1.25) * grad * dust * wisps * uOpacity * farFade;
+        gl_FragColor = vec4(uColor.rgb * a * 1.9, 1.0);
+      }
+    `,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = 6;
+  return mesh;
 }
 
 function addGantry(scene, track, t, opts = {}) {
@@ -599,16 +721,19 @@ function addGantry(scene, track, t, opts = {}) {
   for (const side of [-1, 1]) {
     const tower = new THREE.Mesh(new THREE.BoxGeometry(0.85, height + 1.0, 1.15), darkMat);
     tower.position.set(side * span, height / 2 - 0.5, 0);
+    tower.castShadow = true;
     group.add(tower);
     const trim = new THREE.Mesh(new THREE.BoxGeometry(0.12, height - 1.4, 0.14), accentMat);
     trim.position.set(side * (span - 0.5), height / 2, -0.58);
     group.add(trim);
     const foot = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.7, 1.9), darkMat);
     foot.position.set(side * span, 0.0, 0);
+    foot.castShadow = true;
     group.add(foot);
   }
   const beam = new THREE.Mesh(new THREE.BoxGeometry(span * 2 + 1.1, 0.95, 1.15), darkMat);
   beam.position.set(0, height, 0);
+  beam.castShadow = true;
   group.add(beam);
   const underTrim = new THREE.Mesh(new THREE.BoxGeometry(span * 2 - 1.2, 0.12, 0.15), accentMat);
   underTrim.position.set(0, height - 0.54, -0.58);
@@ -634,6 +759,7 @@ function addGantry(scene, track, t, opts = {}) {
   if (opts.lights) {
     const housing = new THREE.Mesh(new THREE.BoxGeometry(7.0, 1.05, 0.5), darkMat);
     housing.position.set(0, height - 3.1, -0.6);
+    housing.castShadow = true;
     group.add(housing);
     bulbs = [];
     for (let i = 0; i < 5; i++) {
@@ -642,6 +768,11 @@ function addGantry(scene, track, t, opts = {}) {
       bulb.position.set(-2.6 + i * 1.3, height - 3.1, -0.9);
       group.add(bulb);
       bulbs.push(mat);
+      // Volumetric shaft falling from each start light toward the grid.
+      const shaft = makeVolumetricShaft('#ffe4b8', { height: 6.4, radiusTop: 0.22, radiusBottom: 1.9, opacity: 0.16 });
+      shaft.position.set(-2.6 + i * 1.3, height - 3.25, -0.9);
+      group.add(shaft);
+      opts.shafts?.push(shaft);
     }
   }
   scene.add(group);
@@ -693,6 +824,8 @@ function addPitComplex(scene, track, circuit, state) {
     // Canopy roof
     const roof = new THREE.Mesh(new THREE.BoxGeometry(5.0, 0.32, 5.8), roofMat);
     roof.position.set(x, 4.2, 0);
+    roof.castShadow = true;
+    roof.receiveShadow = true;
     g.add(roof);
     const roofLip = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.42, 5.8), lightMat);
     roofLip.position.set(x + 2.42, 4.12, 0);
@@ -701,11 +834,18 @@ function addPitComplex(scene, track, circuit, state) {
     for (const z of [-2.5, 2.5]) {
       const post = new THREE.Mesh(new THREE.BoxGeometry(0.26, 4.4, 0.26), darkMat);
       post.position.set(x - 2.2, 1.9, z);
+      post.castShadow = true;
       g.add(post);
     }
     const back = new THREE.Mesh(new THREE.BoxGeometry(0.3, 4.0, 5.6), darkMat);
     back.position.set(x - 2.5, 1.8, 0);
+    back.castShadow = true;
     g.add(back);
+    // Volumetric work-light shaft under the canopy, spilling onto the pit lane.
+    const shaft = makeVolumetricShaft(green, { height: 3.9, radiusTop: 0.3, radiusBottom: 1.9, opacity: 0.15 });
+    shaft.position.set(x + 0.5, 4.02, 0);
+    g.add(shaft);
+    state.shafts.push(shaft);
     // Tool cabinet + glowing screen
     const cab = new THREE.Mesh(new THREE.BoxGeometry(1.1, 1.25, 1.8), toolMat);
     cab.position.set(x - 1.65, 0.55, (k % 2 ? -1 : 1) * 1.0);
@@ -744,6 +884,7 @@ function addBillboards(scene, track, circuit, rand) {
     const mat = makeBillboardMaterial({ ...bb, accent: circuit.accent, accent2: circuit.accent2 });
     const board = new THREE.Mesh(new THREE.PlaneGeometry(10.5, 5.25), mat);
     board.rotation.y = -lx * Math.PI / 2;
+    board.castShadow = true;
     g.add(board);
     // Neon frame
     const frameMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(circuit.accent).multiplyScalar(1.7) });
@@ -760,6 +901,7 @@ function addBillboards(scene, track, circuit, rand) {
     for (const z of [-3.4, 3.4]) {
       const pole = new THREE.Mesh(new THREE.BoxGeometry(0.36, poleLen, 0.36), poleMat);
       pole.position.set(lx * 0.35, -2.55 - poleLen / 2, z);
+      pole.castShadow = true;
       g.add(pole);
     }
     scene.add(g);
@@ -1351,7 +1493,7 @@ function updateAmbient(state, dt, time, camera) {
 // Main entry
 // ---------------------------------------------------------------------------
 
-export function buildRaceScene(track, circuit, envMap = null) {
+export function buildRaceScene(track, circuit, envMap = null, opts = {}) {
   const theme = THEMES[circuit.theme] || THEMES.dusk;
   const rand = mulberry32(hashString(track.trackId + '-world'));
   const scene = new THREE.Scene();
@@ -1362,6 +1504,10 @@ export function buildRaceScene(track, circuit, envMap = null) {
   }
   scene.background = new THREE.Color(theme.fog[0]);
 
+  const gfx = {
+    reflectionUniforms: opts.reflectionUniforms || null,
+    sssUniforms: opts.sssUniforms || null,
+  };
   const state = {
     scroll: [],
     beacons: [],
@@ -1373,19 +1519,49 @@ export function buildRaceScene(track, circuit, envMap = null) {
     rand,
     pitLights: null,
     startBulbs: null,
+    reflectMeshes: [],
+    shafts: [],
+    gfx,
   };
 
   const sky = createSky(scene, theme, circuit, state);
 
-  // Lighting.
+  // Lighting. The sun casts soft shadows (variance shadow map) with a tight frustum
+  // that follows the camera, so nearby cars and gantries get crisp soft-edged shadows.
   const hemi = new THREE.HemisphereLight(theme.hemi[0], theme.hemi[1], theme.hemi[2]);
   scene.add(hemi);
-  const sun = new THREE.DirectionalLight(theme.sunLight[0], theme.sunLight[1]);
-  sun.position.set(...theme.sunLight[2]);
+  // A stronger key light keeps soft cast shadows readable against the ambient fill.
+  const shadowBoost = 1.32;
+  const sun = new THREE.DirectionalLight(theme.sunLight[0], theme.sunLight[1] * shadowBoost);
+  const sunOffset = new THREE.Vector3(...theme.sunLight[2]);
+  sun.position.copy(sunOffset);
   scene.add(sun);
+  scene.add(sun.target);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(opts.highQuality === false ? 512 : 1024, opts.highQuality === false ? 512 : 1024);
+  sun.shadow.camera.near = 20;
+  sun.shadow.camera.far = 340;
+  sun.shadow.camera.left = -36;
+  sun.shadow.camera.right = 36;
+  sun.shadow.camera.top = 36;
+  sun.shadow.camera.bottom = -36;
+  sun.shadow.bias = -0.0005;
+  sun.shadow.normalBias = 0.03;
+  sun.shadow.radius = 3;
+  sun.shadow.blurSamples = 8;
   const rim = new THREE.DirectionalLight(theme.rimLight[0], theme.rimLight[1]);
   rim.position.set(...theme.rimLight[2]);
   scene.add(rim);
+
+  // Translucency lighting: the SSS term follows the sky sun and its colour.
+  if (gfx.sssUniforms) {
+    gfx.sssUniforms.uSssSunDir.value.set(...theme.sky.sunDir).normalize();
+    const sc = new THREE.Color(theme.sunLight[0]).lerp(new THREE.Color(theme.rimLight[0]), 0.3);
+    gfx.sssUniforms.uSssSunColor.value.copy(sc).multiplyScalar(0.55);
+  }
+  const skySunDir = new THREE.Vector3(...theme.sky.sunDir).normalize();
+  const rayColor = new THREE.Color(theme.sky.sun).lerp(new THREE.Color(theme.sky.horizon), 0.3);
+  const rayStrength = Math.max(0.08, Math.min(0.62, theme.sky.sunGlow * 0.2));
 
   // Ground plane.
   const groundTex = createGroundTextures(theme.ground.kind, circuit.accent, circuit.accent2);
@@ -1406,10 +1582,11 @@ export function buildRaceScene(track, circuit, envMap = null) {
   groundGeo.rotateX(-Math.PI / 2);
   const ground = new THREE.Mesh(groundGeo, groundMat);
   ground.position.y = GROUND_Y;
+  ground.receiveShadow = true;
   scene.add(ground);
 
   // Road and architecture.
-  addRoad(scene, track, circuit, state);
+  addRoad(scene, track, circuit, state, gfx);
   const startGantry = addGantry(scene, track, 0.0, {
     title: "CRASH 'N' BURN",
     sub: 'DEATHDROME 2044  //  START · FINISH',
@@ -1422,6 +1599,7 @@ export function buildRaceScene(track, circuit, envMap = null) {
     signH: 2.35,
     signOffset: 1.1,
     lights: true,
+    shafts: state.shafts,
   });
   state.startBulbs = startGantry.bulbs;
   addGantry(scene, track, 0.335, {
@@ -1459,8 +1637,22 @@ export function buildRaceScene(track, circuit, envMap = null) {
 
   addAmbientParticles(scene, theme, state);
 
+  // Static batching pass: plain props become trim-sheet batches per world chunk
+  // with baked vertex AO and quantized attributes; canvas signs share one atlas.
+  // Anything animated (sky, road reflections, beacons, bulbs, shafts, shards,
+  // ambient dust) is excluded and keeps updating on its own.
+  const dynamicRoots = new Set([sky.group, ground]);
+  const dynamicMeshes = new Set();
+  for (const s of state.shards) dynamicMeshes.add(s.mesh);
+  if (state.ambient) dynamicMeshes.add(state.ambient.points);
+  const dynamicMaterials = new Set();
+  for (const b of state.beacons) dynamicMaterials.add(b.mat);
+  if (state.startBulbs) for (const m of state.startBulbs) dynamicMaterials.add(m);
+  if (state.pitLights) dynamicMaterials.add(state.pitLights);
+  const batch = batchStaticWorld(scene, { dynamicRoots, dynamicMeshes, dynamicMaterials, groundY: GROUND_Y });
+  state.culling = { tested: 0, occluded: 0, occluders: batch.bake.occluders, active: false };
   const baseHemi = theme.hemi[2];
-  const baseSun = theme.sunLight[1];
+  const baseSun = theme.sunLight[1] * shadowBoost;
   let lastLightsKey = '';
 
   function setStartLights(redCount, green) {
@@ -1483,6 +1675,17 @@ export function buildRaceScene(track, circuit, envMap = null) {
     state.time = time;
     sky.group.position.copy(camera.position);
     sky.uniforms.uTime.value = time;
+
+    // Follow the camera with the sun's shadow frustum (centred ahead on the road).
+    camera.getWorldDirection(_camDir);
+    _focus.copy(camera.position).addScaledVector(_camDir, 30);
+    sun.target.position.copy(_focus);
+    sun.position.copy(_focus).add(sunOffset);
+    sun.target.updateMatrixWorld();
+    sun.updateMatrixWorld();
+    if (gfx.sssUniforms) gfx.sssUniforms.uSssTime.value = time;
+    if (gfx.reflectionUniforms) gfx.reflectionUniforms.uReflectionTime.value = time;
+    for (const s of state.shafts) s.material.uniforms.uTime.value = time;
 
     if (state.lightning) {
       state.lightningTimer -= dt;
@@ -1521,6 +1724,12 @@ export function buildRaceScene(track, circuit, envMap = null) {
     }
 
     updateAmbient(state, dt, time, camera);
+
+    // Software occlusion culling: hide batch chunks that sit fully behind the
+    // large static occluders. The occluder test is conservative (see gfx/occlusion.js).
+    if (camera && batch.occluder && batch.occludees.length) {
+      state.culling = batch.occluder.update(camera, batch.occludees);
+    }
   }
 
   const api = {
@@ -1529,8 +1738,29 @@ export function buildRaceScene(track, circuit, envMap = null) {
     exposure: theme.exposure,
     update,
     setStartLights,
-    dispose() { disposeScene(scene); },
+    dispose() {
+      disposeScene(scene);
+      // Free the sun's variance shadow targets (map + blur pass) with the scene.
+      sun.shadow.dispose();
+      sun.shadow.map = null;
+      sun.shadow.mapPass = null;
+    },
     state,
+    reflectionHide: state.reflectMeshes,
+    sun,
+    stats: {
+      staticSourceMeshes: batch.sourceMeshes,
+      staticBatches: batch.batches,
+      trimSheet: batch.trimSheet,
+      signAtlas: batch.signAtlas,
+      bake: batch.bake,
+      batchGeometryBytes: batch.bytes,
+    },
+    // Screen-space sun shafts: direction is the sky shader's sun, colour and power per theme.
+    sunShaft: { dir: skySunDir, color: rayColor, strength: rayStrength },
+    setQuality(high) {
+      resizeShadowMap(sun, high ? 1024 : 512);
+    },
   };
   return api;
 }

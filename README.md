@@ -18,7 +18,7 @@ A browser-based 3D combat racing game inspired by Crystal Dynamics' **Crash 'N' 
 - **Chase and cockpit cameras**, live track map, standings, lock reticle and a results screen that explains every point and dollar.
 - **Original rock 'n' roll and heavy metal soundtrack and SFX**, synthesised live with the Web Audio API. No audio files. Seven songs: four rock 'n' roll and three heavy metal. Crash Course, the first circuit and open from the start, plays thrash metal ("Slag Hammer"); Whiplash and Shockwave play desert rock and hard rock; Firestorm plays rock 'n' roll; Wasteland and Deathdrome play doom-flavoured heavy metal and a twin-guitar power metal anthem. Each Rally circuit card shows its song name and style.
 - **Saves progress** in the browser (localStorage): tournament, records, rally clears, unlocks and champion.
-- **High and Performance graphics modes.**
+- **High and Performance graphics modes.** High adds an HDR sky environment, soft shadows, ambient occlusion, planar road and floor reflections, subsurface scattering on water, ice and glass, volumetric light shafts, speed and nitro motion blur, wheel spray and tire smoke particles, bloom, FXAA and a per-circuit colour grade. Performance mode draws the scene directly with no post pipeline. Both modes share a batched static world on a 4×4 trim sheet with a packed sign atlas, baked vertex AO, quantized meshes, frustum and CPU occlusion culling, three-tier vehicle LOD (full model, low proxy, baked billboard impostor), pooled effects and projectiles, and a uniform-driven combined reflection/subsurface shader.
 
 ![Race action](public/screenshots/race1-action.jpg)
 ![Floyd's Auto Shop](public/screenshots/09-shop.jpg)

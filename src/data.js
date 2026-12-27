@@ -143,8 +143,6 @@ export const WEAPON_DEFS = [
   },
 ];
 
-export const WEAPON_MAP = Object.fromEntries(WEAPON_DEFS.map((w) => [w.id, w]));
-
 // Effects are indexed by the upgrade level (0 = stock, 3 = fully upgraded).
 export const UPGRADE_EFFECTS = {
   guns: { dmg: [1, 1.3, 1.65, 2.05], ammo: [140, 175, 215, 260], cooldown: [0.085, 0.08, 0.075, 0.07] },
@@ -428,6 +426,4 @@ export function isCircuitUnlocked(save, circuitIndex) {
   return Boolean(save.rally?.unlocked?.[circuitIndex]);
 }
 
-export function championName(save) {
-  return save.champion ? DRIVER_MAP[save.champion.driverId]?.name || 'CHAMPION' : null;
-}
+
