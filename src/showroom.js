@@ -47,9 +47,53 @@ function makeSunTexture() {
   }, { clampS: true, clampT: true });
 }
 
+// Softbox environment for the showroom cars: a dark room with bright strip lights
+// overhead and cool / warm side strips. Paint, glass and chrome pick up these long
+// highlights instead of the flat white room used by the race scenes.
+export function createCarEnvMap(renderer) {
+  const scene = new THREE.Scene();
+  const box = new THREE.BoxGeometry();
+  const strip = (color, power, sx, sy, sz, x, y, z) => {
+    const mat = new THREE.MeshBasicMaterial({ color: new THREE.Color(color).multiplyScalar(power), side: THREE.DoubleSide });
+    const m = new THREE.Mesh(box, mat);
+    m.position.set(x, y, z);
+    m.scale.set(sx, sy, sz);
+    scene.add(m);
+  };
+  // Dark wraparound room, soft side walls and a dim floor bounce so metal and glass
+  // pick up grey reflections instead of pure black.
+  const room = new THREE.Mesh(box, new THREE.MeshBasicMaterial({ color: '#10121b', side: THREE.BackSide }));
+  room.scale.set(42, 28, 42);
+  scene.add(room);
+  strip('#0e0e18', 1, 36, 0.2, 36, 0, -8.5, 0);
+  strip('#262c3a', 1.0, 0.2, 14, 26, -11, 2.6, 0);
+  strip('#302826', 0.9, 0.2, 14, 26, 11, 2.6, 0);
+  strip('#1e2332', 0.9, 22, 14, 0.2, 0, 2.6, -11);
+  strip('#1c1f2c', 0.8, 22, 14, 0.2, 0, 2.6, 11);
+  // Slim overhead strip lights run along the car.
+  strip('#ffffff', 6.5, 16, 0.25, 0.6, 0, 9.0, -1.2);
+  strip('#d6e8ff', 4.0, 13, 0.2, 0.3, 0, 9.4, 1.4);
+  strip('#aebfff', 3.2, 11, 0.2, 0.25, 0, 8.8, -3.0);
+  // Tall side strips: cool from the rear-left, warm from the front-right.
+  strip('#bfe6ff', 8.0, 0.2, 6.5, 1.1, -8.5, 3.4, -1.8);
+  strip('#ffd9b4', 6.5, 0.2, 5.5, 0.9, 8.5, 3.0, 1.2);
+  // Low fill panels lift the nose and flanks.
+  strip('#b9c8ff', 2.0, 5.0, 1.3, 0.2, 3.6, 1.2, 10.5);
+  strip('#ff9dc4', 1.8, 4.5, 1.1, 0.2, -4.5, 1.1, 9.5);
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const tex = pmrem.fromScene(scene, 0.035).texture;
+  pmrem.dispose();
+  const mats = new Set();
+  scene.traverse((o) => { if (o.isMesh) mats.add(o.material); });
+  box.dispose();
+  mats.forEach((m) => m.dispose());
+  return tex;
+}
+
 export class Showroom {
-  constructor(envMap) {
+  constructor(envMap, carEnv = null) {
     this.envMap = envMap;
+    this.carEnv = carEnv;
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color('#04040b');
     this.scene.fog = new THREE.FogExp2('#06050f', 0.016);
@@ -207,25 +251,25 @@ export class Showroom {
 
   buildLights() {
     const scene = this.scene;
-    this.hemi = new THREE.HemisphereLight('#b8c7ff', '#1a0f20', 0.4);
+    this.hemi = new THREE.HemisphereLight('#b8c7ff', '#1a0f20', 0.3);
     scene.add(this.hemi);
 
-    this.keyLight = new THREE.SpotLight('#26e3ff', 95, 40, 0.62, 0.55, 1.4);
+    this.keyLight = new THREE.SpotLight('#26e3ff', 70, 40, 0.62, 0.55, 1.4);
     this.keyLight.position.set(5.5, 7.0, 6.0);
     this.keyLight.target.position.set(0, 0.9, 0);
     scene.add(this.keyLight, this.keyLight.target);
 
-    this.rimLight = new THREE.SpotLight('#ff7a2a', 75, 40, 0.7, 0.6, 1.4);
+    this.rimLight = new THREE.SpotLight('#ff7a2a', 56, 40, 0.7, 0.6, 1.4);
     this.rimLight.position.set(-6.0, 4.8, -4.5);
     this.rimLight.target.position.set(0, 1.0, 0);
     scene.add(this.rimLight, this.rimLight.target);
 
-    this.topLight = new THREE.SpotLight('#fff2e0', 68, 40, 0.55, 0.7, 1.5);
+    this.topLight = new THREE.SpotLight('#fff2e0', 44, 40, 0.55, 0.7, 1.5);
     this.topLight.position.set(-1.5, 8.5, 2.5);
     this.topLight.target.position.set(0, 0.8, 0);
     scene.add(this.topLight, this.topLight.target);
 
-    this.fillLight = new THREE.PointLight('#ff4d9a', 6, 20, 2);
+    this.fillLight = new THREE.PointLight('#ff4d9a', 4.5, 20, 2);
     this.fillLight.position.set(3.8, 1.0, 4.2);
     scene.add(this.fillLight);
   }
@@ -257,7 +301,7 @@ export class Showroom {
       this.car = null;
     }
     this.driver = driver;
-    const car = createCarModel(driver, { glow: true });
+    const car = createCarModel(driver, { glow: true, envMap: this.carEnv });
     car.group.scale.setScalar(1.12);
     car.group.position.y = 0.035;
     car.group.rotation.y = 0.6;
@@ -270,10 +314,10 @@ export class Showroom {
     this.accent2.copy(accent2);
     this.accentMats.forEach((m) => m.color.copy(accent).multiplyScalar(2.2));
     this.accent2Mats.forEach((m) => m.color.copy(accent2).multiplyScalar(1.9));
-    this.keyLight.color.copy(accent).lerp(new THREE.Color('#ffffff'), 0.25);
+    this.keyLight.color.copy(accent).lerp(new THREE.Color('#ffffff'), 0.62);
     this.rimLight.color.copy(accent2).lerp(new THREE.Color('#ff5a2a'), 0.3);
     this.fillLight.color.copy(accent);
-    this.fillLight.intensity = 6;
+    this.fillLight.intensity = 4.5;
   }
 
   resize(aspect) {
@@ -299,7 +343,7 @@ export class Showroom {
     this.sun.material.opacity = 0.56 + 0.04 * Math.sin(time * 0.8);
     this.dust.rotation.y = time * 0.012;
     this.dust.position.y = Math.sin(time * 0.2) * 0.15;
-    this.fillLight.intensity = 6 + 1.5 * Math.sin(time * 2.2);
-    this.rimLight.intensity = 75 + 9 * Math.sin(time * 1.4 + 0.5);
+    this.fillLight.intensity = 4.5 + 1.1 * Math.sin(time * 2.2);
+    this.rimLight.intensity = 56 + 7 * Math.sin(time * 1.4 + 0.5);
   }
 }

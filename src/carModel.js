@@ -4,6 +4,7 @@
 
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { getVehicleTextures, makeDoorRoundel } from './worldArt.js';
 
 const DRIVER_NUMBERS = { fang: 1, druger: 2, tasman: 3, max: 4, klaw: 5, rocker: 6 };
@@ -138,46 +139,90 @@ function add(parent, geo, mat, x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0) {
 
 const V2 = (x, y = x) => new THREE.Vector2(x, y);
 
-// Treaded tire with rounded rubber shoulders, shared by car and drone wheels.
-function addTire(wheel, radius, width, mats, radial = 26) {
-  const tire = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, width, radial, 1), [mats.tread, mats.sidewall, mats.sidewall]);
-  tire.rotation.z = Math.PI / 2;
-  wheel.add(tire);
+// Treaded tire with rounded rubber shoulders and an open centre for the rim.
+// Shared by car and drone wheels.
+function addTire(wheel, radius, width, mats, radial = 28) {
+  const tread = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, width, radial, 1, true), mats.tread);
+  tread.rotation.z = Math.PI / 2;
+  wheel.add(tread);
   const tube = radius * 0.085;
+  const sideGeo = new THREE.RingGeometry(radius * 0.6, radius, radial, 1);
   for (const side of [-1, 1]) {
     const shoulder = new THREE.Mesh(new THREE.TorusGeometry(radius - tube, tube, 8, radial + 4), mats.rubber);
     shoulder.rotation.y = Math.PI / 2;
     shoulder.position.x = side * (width * 0.5 - tube * 0.5);
     wheel.add(shoulder);
+    const sidewall = new THREE.Mesh(sideGeo, mats.sidewall);
+    sidewall.rotation.y = side * Math.PI / 2;
+    sidewall.position.x = side * (width * 0.5 - 0.008);
+    wheel.add(sidewall);
   }
 }
 
-// One wheel: tire, alloy spokes in front of a dark dusty barrel disc, and a painted hub.
+// One wheel: tire, dark inner barrel, drilled brake disc with caliper, twin alloy
+// spokes, painted hub cap and wheel bolts.
 function buildWheel(radius, width, mats) {
   const pivot = new THREE.Group();
   const wheel = new THREE.Group();
   addTire(wheel, radius, width, mats);
-  const rimDisc = new THREE.Mesh(new THREE.CylinderGeometry(radius * 0.62, radius * 0.62, width + 0.03, 26), mats.rimBack);
-  rimDisc.rotation.z = Math.PI / 2;
-  wheel.add(rimDisc);
-  const hub = new THREE.Mesh(new THREE.CylinderGeometry(radius * 0.2, radius * 0.2, width + 0.08, 14), mats.hub);
+  const barrel = new THREE.Mesh(new THREE.CylinderGeometry(radius * 0.635, radius * 0.635, width * 0.72, 28), mats.rimBack);
+  barrel.rotation.z = Math.PI / 2;
+  wheel.add(barrel);
+  const disc = new THREE.Mesh(new THREE.CylinderGeometry(radius * 0.5, radius * 0.5, width * 0.52, 24), mats.brake);
+  disc.rotation.z = Math.PI / 2;
+  wheel.add(disc);
+  const caliper = new THREE.Mesh(new RoundedBoxGeometry(width * 0.66, radius * 0.25, radius * 0.2, 2, radius * 0.04), mats.paintDark);
+  caliper.position.set(0, radius * 0.34, -radius * 0.2);
+  caliper.rotation.x = -0.5;
+  wheel.add(caliper);
+  // Alloy rim lips frame the wheel face on both sides.
+  for (const side of [-1, 1]) {
+    const lip = new THREE.Mesh(new THREE.TorusGeometry(radius * 0.655, radius * 0.034, 8, 30), mats.spokeMat);
+    lip.rotation.y = Math.PI / 2;
+    lip.position.x = side * (width * 0.5 - radius * 0.02);
+    wheel.add(lip);
+  }
+  // Five twin spokes run from the hub to the rim lip in one merged mesh.
+  const spokeGeo = worldUVGeo(new THREE.BoxGeometry(width * 0.8, radius * 0.5, radius * 0.085));
+  spokeGeo.translate(0, radius * 0.42, 0);
+  const spokeParts = [];
+  const rot = new THREE.Matrix4();
+  for (let i = 0; i < 5; i++) {
+    for (const split of [-1, 1]) {
+      spokeParts.push(spokeGeo.clone().applyMatrix4(rot.makeRotationX((i / 5) * Math.PI * 2 + split * 0.16)));
+    }
+  }
+  wheel.add(new THREE.Mesh(mergeGeometries(spokeParts, false), mats.spokeMat));
+  spokeParts.forEach((g) => g.dispose());
+  spokeGeo.dispose();
+  // Painted hub cap, alloy centre cap and five wheel bolts merged into one mesh.
+  const hub = new THREE.Mesh(new THREE.CylinderGeometry(radius * 0.19, radius * 0.19, width * 0.86, 18), mats.hubMat);
   hub.rotation.z = Math.PI / 2;
   wheel.add(hub);
+  const cap = new THREE.Mesh(new THREE.CylinderGeometry(radius * 0.085, radius * 0.095, width * 0.9, 14), mats.spokeMat);
+  cap.rotation.z = Math.PI / 2;
+  wheel.add(cap);
+  const lugGeo = new THREE.CylinderGeometry(radius * 0.027, radius * 0.027, width * 0.89, 6);
+  lugGeo.rotateZ(Math.PI / 2);
+  const lugParts = [];
   for (let i = 0; i < 5; i++) {
-    const spoke = new THREE.Mesh(worldUVGeo(new THREE.BoxGeometry(width + 0.055, radius * 1.06, 0.09)), mats.spoke);
-    spoke.rotation.x = (i / 5) * Math.PI;
-    wheel.add(spoke);
+    const a = (i / 5) * Math.PI * 2 + Math.PI / 5;
+    lugParts.push(lugGeo.clone().translate(0, Math.cos(a) * radius * 0.135, Math.sin(a) * radius * 0.135));
   }
+  wheel.add(new THREE.Mesh(mergeGeometries(lugParts, false), mats.spokeMat));
+  lugParts.forEach((g) => g.dispose());
+  lugGeo.dispose();
   pivot.add(wheel);
   return { pivot, wheel };
 }
 
 // Shared material recipes: cars and drones use the same glass, lens and tire finishes.
-function glassMaterial(VT, envMapIntensity = 1.7) {
+// The windshield passes its own map, tint and normal strength.
+function glassMaterial(VT, envMapIntensity = 1.4, surf = VT.glass, color = '#16242f', normalScale = 0.35) {
   return new THREE.MeshPhysicalMaterial({
-    color: '#1e3d56', map: VT.glass.map, normalMap: VT.glass.normalMap, normalScale: V2(0.4),
-    roughnessMap: VT.glass.roughnessMap, roughness: 1.0, metalness: 0.45,
-    clearcoat: 0.65, clearcoatRoughness: 0.85, clearcoatRoughnessMap: VT.glass.roughnessMap, envMapIntensity,
+    color, map: surf.map, normalMap: VT.glass.normalMap, normalScale: V2(normalScale),
+    roughnessMap: surf.roughnessMap, roughness: 1.0, metalness: 0.3,
+    clearcoat: 1.0, clearcoatRoughness: 0.4, clearcoatRoughnessMap: surf.roughnessMap, envMapIntensity,
   });
 }
 
@@ -211,32 +256,33 @@ function createCarMaterials(driver, cfg, opts) {
   const worldUV = (m) => { m.userData.worldUV = true; return m; };
 
   const paint = worldUV(new THREE.MeshPhysicalMaterial({
-    color: new THREE.Color(driver.color).multiplyScalar(0.86),
-    map: VT.paint.map, normalMap: VT.paint.normalMap, normalScale: V2(0.55),
-    roughnessMap: VT.paint.roughnessMap, roughness: 0.4, metalness: 0.42,
-    clearcoat: 0.95, clearcoatRoughness: 0.15, clearcoatRoughnessMap: VT.paint.roughnessMap,
-    clearcoatNormalMap: VT.paint.normalMap, clearcoatNormalScale: V2(0.4), envMapIntensity: 1.0,
+    color: new THREE.Color(driver.color).multiplyScalar(0.72),
+    map: VT.paint.map, normalMap: VT.paint.normalMap, normalScale: V2(0.35),
+    roughnessMap: VT.paint.roughnessMap, roughness: 0.36, metalness: 0.58,
+    clearcoat: 1.0, clearcoatRoughness: 0.1, clearcoatRoughnessMap: VT.paint.roughnessMap,
+    clearcoatNormalMap: VT.paint.normalMap, clearcoatNormalScale: V2(0.2), envMapIntensity: 1.35,
   }));
   const paintDark = worldUV(new THREE.MeshPhysicalMaterial({
-    color: '#111419', map: VT.paint.map, normalMap: VT.paint.normalMap, normalScale: V2(0.6),
+    color: '#0e1116', map: VT.paint.map, normalMap: VT.paint.normalMap, normalScale: V2(0.6),
     roughnessMap: VT.paint.roughnessMap, roughness: 0.45, metalness: 0.6,
     clearcoat: 0.85, clearcoatRoughness: 0.2, clearcoatRoughnessMap: VT.paint.roughnessMap, envMapIntensity: 1.1,
   }));
   const paintSecond = worldUV(new THREE.MeshPhysicalMaterial({
-    color: new THREE.Color(driver.color2).multiplyScalar(0.86),
-    map: VT.paint.map, normalMap: VT.paint.normalMap, normalScale: V2(0.55),
-    roughnessMap: VT.paint.roughnessMap, roughness: 0.4, metalness: 0.42,
-    clearcoat: 0.95, clearcoatRoughness: 0.16, clearcoatRoughnessMap: VT.paint.roughnessMap, envMapIntensity: 0.95,
+    color: new THREE.Color(driver.color2).multiplyScalar(0.74),
+    map: VT.paint.map, normalMap: VT.paint.normalMap, normalScale: V2(0.35),
+    roughnessMap: VT.paint.roughnessMap, roughness: 0.36, metalness: 0.55,
+    clearcoat: 1.0, clearcoatRoughness: 0.11, clearcoatRoughnessMap: VT.paint.roughnessMap, envMapIntensity: 1.25,
   }));
   const carbon = worldUV(new THREE.MeshPhysicalMaterial({
     map: VT.carbon.map, normalMap: VT.carbon.normalMap, normalScale: V2(0.9),
-    roughnessMap: VT.carbon.roughnessMap, roughness: 1.0, metalness: 0.15,
-    clearcoat: 0.55, clearcoatRoughness: 0.14, envMapIntensity: 0.9, specularIntensity: 0.6,
+    roughnessMap: VT.carbon.roughnessMap, roughness: 1.0, metalness: 0.2,
+    clearcoat: 0.28, clearcoatRoughness: 0.26, envMapIntensity: 0.32, specularIntensity: 0.35,
   }));
-  const glass = glassMaterial(VT);
+  const glass = glassMaterial(VT, 1.4);
+  const windshield = glassMaterial(VT, 1.0, VT.windshield, '#182833', 0.3);
   const chrome = worldUV(new THREE.MeshStandardMaterial({
-    color: '#d4d9e3', map: VT.metal.map, normalMap: VT.metal.normalMap, normalScale: V2(0.4),
-    roughnessMap: VT.metal.roughnessMap, roughness: 0.42, metalness: 1.0, envMapIntensity: 1.5,
+    color: '#cdd2dc', map: VT.metal.map, normalMap: VT.metal.normalMap, normalScale: V2(0.2),
+    roughnessMap: VT.metal.roughnessMap, roughness: 0.28, metalness: 1.0, envMapIntensity: 1.8,
   }));
   // Low chassis plate: dusty, matte dark steel.
   const underbody = worldUV(new THREE.MeshStandardMaterial({
@@ -250,22 +296,28 @@ function createCarMaterials(driver, cfg, opts) {
     emissiveIntensity: 1.15, roughnessMap: VT.paint.roughnessMap, roughness: 0.55, metalness: 0.25,
     normalMap: VT.paint.normalMap, normalScale: V2(0.5), envMapIntensity: 0.6,
   }));
-  const headMat = lensMaterial(VT.headLens, '#8f8c80', '#fff0c8', 2.05);
-  const tailMat = lensMaterial(VT.tailLens, '#9a3236', '#ff2233', 2.25);
-  const tailRoundMat = lensMaterial(VT.tailRound, '#9a3236', '#ff2233', 2.35);
+  const headMat = lensMaterial(VT.headLens, '#8b9099', '#ffe9c4', 0.95);
+  const tailMat = lensMaterial(VT.tailLens, '#93979f', '#ff2b38', 0.95);
+  const tailRoundMat = lensMaterial(VT.tailRound, '#93979f', '#ff2b38', 1.05);
   const { rubber, tread, sidewall } = tireMaterials(VT);
-  // Alloy spokes in the car's trim colour in front of a dark, dusty brake/barrel disc.
+  // Alloy spokes blend the car's trim colour with steel, over a dark barrel and a
+  // drilled brake disc. The caliper shares the dark gloss paint.
+  const railTint = new THREE.Color(cfg.colors.rail || '#c9ced8').lerp(new THREE.Color('#aeb4bd'), 0.6);
   const rimBack = new THREE.MeshStandardMaterial({
-    color: '#232730', map: VT.rim.map, normalMap: VT.rim.normalMap, normalScale: V2(0.8),
-    roughnessMap: VT.rim.roughnessMap, roughness: 0.75, metalness: 0.8, envMapIntensity: 0.8,
+    color: '#1c2027', map: VT.rim.map, normalMap: VT.rim.normalMap, normalScale: V2(0.8),
+    roughnessMap: VT.rim.roughnessMap, roughness: 0.8, metalness: 0.75, envMapIntensity: 0.7, side: THREE.DoubleSide,
+  });
+  const brake = new THREE.MeshStandardMaterial({
+    map: VT.brake.map, normalMap: VT.brake.normalMap, normalScale: V2(0.9),
+    roughnessMap: VT.brake.roughnessMap, roughness: 1.0, metalness: 0.8, envMapIntensity: 0.9,
   });
   const spokeMat = worldUV(new THREE.MeshStandardMaterial({
-    color: cfg.colors.rail || '#c9ced8', map: VT.metal.map, normalMap: VT.metal.normalMap, normalScale: V2(0.5),
-    roughnessMap: VT.metal.roughnessMap, roughness: 0.45, metalness: 0.95, envMapIntensity: 1.3,
+    color: railTint, map: VT.metal.map, normalMap: VT.metal.normalMap, normalScale: V2(0.4),
+    roughnessMap: VT.metal.roughnessMap, roughness: 0.4, metalness: 0.9, envMapIntensity: 1.7,
   }));
   const hubMat = new THREE.MeshStandardMaterial({
-    color: driver.color, map: VT.paint.map, roughnessMap: VT.paint.roughnessMap, roughness: 0.5, metalness: 0.7,
-    emissive: new THREE.Color(driver.color), emissiveIntensity: 0.18, envMapIntensity: 0.8,
+    color: new THREE.Color(driver.color).multiplyScalar(0.72), map: VT.paint.map, roughnessMap: VT.paint.roughnessMap,
+    roughness: 0.45, metalness: 0.7, envMapIntensity: 1.1,
   });
   const exhaustMat = new THREE.MeshStandardMaterial({
     map: VT.exhaust.map, normalMap: VT.exhaust.normalMap, normalScale: V2(0.8),
@@ -276,14 +328,21 @@ function createCarMaterials(driver, cfg, opts) {
   // Race scenes use a strong low sun under bloom. Duller roughness, clearcoat and
   // environment scalars keep the baked gloss variation without blowing out.
   if (opts.tame) {
-    paint.roughness = 1.3; paint.clearcoat = 0.22; paint.clearcoatRoughness = 0.9; paint.envMapIntensity = 0.35; paint.specularIntensity = 0.28;
-    paintSecond.roughness = 1.32; paintSecond.clearcoat = 0.2; paintSecond.clearcoatRoughness = 0.9; paintSecond.envMapIntensity = 0.33; paintSecond.specularIntensity = 0.28;
+    paint.roughness = 1.3; paint.clearcoat = 0.22; paint.clearcoatRoughness = 0.9; paint.envMapIntensity = 0.4; paint.specularIntensity = 0.28; paint.metalness = 0.45;
+    paintSecond.roughness = 1.32; paintSecond.clearcoat = 0.2; paintSecond.clearcoatRoughness = 0.9; paintSecond.envMapIntensity = 0.38; paintSecond.specularIntensity = 0.28; paintSecond.metalness = 0.42;
     paintDark.roughness = 1.0; paintDark.clearcoat = 0.3; paintDark.clearcoatRoughness = 0.8; paintDark.envMapIntensity = 0.5;
-    carbon.clearcoat = 0.22; carbon.clearcoatRoughness = 0.45; carbon.envMapIntensity = 0.45;
+    carbon.clearcoat = 0.16; carbon.clearcoatRoughness = 0.55; carbon.envMapIntensity = 0.25;
     chrome.roughness = 0.6; chrome.envMapIntensity = 0.9;
-    glass.envMapIntensity = 1.2;
+    glass.envMapIntensity = 1.0;
+    windshield.envMapIntensity = 1.0;
+    headMat.emissiveIntensity = 2.0;
+    tailMat.emissiveIntensity = 2.2;
+    tailRoundMat.emissiveIntensity = 2.3;
+    spokeMat.roughness = 0.52; spokeMat.envMapIntensity = 0.9;
+    brake.envMapIntensity = 0.6;
+    hubMat.envMapIntensity = 0.6;
   }
-  return { paint, paintDark, paintSecond, carbon, glass, chrome, underbody, accentMat, headMat, tailMat, tailRoundMat, rubber, tread, sidewall, rimBack, spokeMat, hubMat, exhaustMat, decalMat };
+  return { paint, paintDark, paintSecond, carbon, glass, windshield, chrome, underbody, accentMat, headMat, tailMat, tailRoundMat, rubber, tread, sidewall, rimBack, brake, spokeMat, hubMat, exhaustMat, decalMat };
 }
 
 export function createCarModel(driver, opts = {}) {
@@ -298,7 +357,10 @@ export function createCarModel(driver, opts = {}) {
 
   // --- Materials (fresh per car; shared texture maps live in worldArt.js).
   const M = createCarMaterials(driver, cfg, opts);
-  const { paint, paintDark, paintSecond, carbon, glass, chrome, underbody, accentMat, headMat, tailMat, tailRoundMat, exhaustMat, decalMat } = M;
+  if (opts.envMap) {
+    for (const m of Object.values(M)) if (m && m.isMeshStandardMaterial) m.envMap = opts.envMap;
+  }
+  const { paint, paintDark, paintSecond, carbon, glass, windshield, chrome, underbody, accentMat, headMat, tailMat, tailRoundMat, rubber, exhaustMat, decalMat } = M;
 
   // --- Main body extruded from the side profile.
   const bodyMesh = new THREE.Mesh(profileGeometry(cfg.profile, W, 0.075), paint);
@@ -319,19 +381,24 @@ export function createCarModel(driver, opts = {}) {
   const nz = -gdy / gLen;
   const ny = gdz / gLen;
   const shield = add(
-    body, new RoundedBoxGeometry(W * 0.72, 0.055, gLen * 0.96, 2, 0.02), glass,
+    body, new RoundedBoxGeometry(W * 0.72, 0.055, gLen * 0.96, 2, 0.02), windshield,
     0, (cy + ry) / 2 + ny * 0.07, (cz + rz) / 2 + nz * 0.07, gTheta, 0, 0,
   );
   shield.name = 'windshield';
+  // Parked wipers rest on the glass near the cowl.
+  for (const side of [-1, 1]) {
+    add(shield, new RoundedBoxGeometry(0.5, 0.022, 0.032, 2, 0.01), rubber, side * W * 0.17, 0.048, gLen * 0.3 + side * 0.02, 0, side * 0.2, 0);
+  }
 
-  // Side windows.
+  // Side windows with a dark rubber surround.
   const winH = cfg.windowH || 0.3;
   const rw = rWindowRear(cfg);
   const roofLen = Math.abs(rz - rw);
   const winCenterZ = (rz + rw) / 2;
   const winY = ry - winH * 0.52;
   for (const side of [-1, 1]) {
-    add(body, new RoundedBoxGeometry(0.05, winH, roofLen * 0.86, 2, 0.03), glass, side * (W / 2 + 0.035), winY, winCenterZ, 0.08, 0, 0);
+    add(body, new RoundedBoxGeometry(0.04, winH + 0.07, roofLen * 0.9, 2, 0.025), paintDark, side * (W / 2 + 0.02), winY, winCenterZ, 0.08, 0, 0);
+    add(body, new RoundedBoxGeometry(0.05, winH, roofLen * 0.84, 2, 0.03), glass, side * (W / 2 + 0.04), winY, winCenterZ, 0.08, 0, 0);
   }
 
   // Side accent stripe, dusty rocker sill, door shut lines and door roundel.
@@ -350,22 +417,42 @@ export function createCarModel(driver, opts = {}) {
     add(body, new RoundedBoxGeometry(0.055, 0.14, L * 0.68, 2, 0.03), underbody, side * (W / 2 + 0.022), cfg.baseY + 0.02, 0.05);
     // Door shut lines under the side window.
     for (const sz of [seamA, seamB]) add(body, new RoundedBoxGeometry(0.022, seamH, 0.03, 2, 0.008), paintDark, side * (W / 2 + 0.05), seamY, sz);
+    // Recessed door handle with a chrome pull.
+    add(body, new RoundedBoxGeometry(0.03, 0.075, 0.2, 2, 0.015), paintDark, side * (W / 2 + 0.04), seamTop - 0.1, seamA - 0.1);
+    add(body, new RoundedBoxGeometry(0.035, 0.04, 0.16, 2, 0.016), chrome, side * (W / 2 + 0.062), seamTop - 0.1, seamA - 0.1);
     // Chipped number roundel decal on the door.
     add(body, new THREE.PlaneGeometry(roundelR * 2, roundelR * 2), decalMat, side * (W / 2 + 0.066), roundelY, roundelZ, 0, side * Math.PI / 2, 0);
+    // Circular fuel filler cap on the left rear quarter.
+    if (side === -1) {
+      add(body, new THREE.CylinderGeometry(0.11, 0.11, 0.03, 18), paintDark, side * (W / 2 + 0.02), cfg.baseY + 0.62, seamB - 0.28, 0, 0, Math.PI / 2);
+      add(body, new THREE.TorusGeometry(0.09, 0.012, 6, 20), chrome, side * (W / 2 + 0.04), cfg.baseY + 0.62, seamB - 0.28, 0, Math.PI / 2, 0);
+    }
   }
 
-  // Headlights (front = +z).
+  // Door mirrors with a reflective glass face.
+  for (const side of [-1, 1]) {
+    const mz = cz - 0.34, my = seamTop + 0.08;
+    add(body, new RoundedBoxGeometry(0.16, 0.05, 0.07, 2, 0.02), paint, side * (W / 2 + 0.07), my - 0.02, mz + 0.02);
+    add(body, new RoundedBoxGeometry(0.3, 0.13, 0.18, 2, 0.05), paint, side * (W / 2 + 0.2), my, mz);
+    add(body, new RoundedBoxGeometry(0.24, 0.09, 0.02, 2, 0.008), chrome, side * (W / 2 + 0.2), my, mz - 0.093);
+  }
+
+  // Headlights (front = +z): dark housings with detailed lens bars.
   const noseY = cfg.profile[2][1];
   for (const side of [-1, 1]) {
-    add(body, new RoundedBoxGeometry(0.56, 0.11, 0.08, 2, 0.04), headMat, side * (W * 0.31), noseY + 0.05, L / 2 + 0.035);
+    add(body, new RoundedBoxGeometry(0.64, 0.165, 0.07, 2, 0.04), paintDark, side * (W * 0.31), noseY + 0.05, L / 2 + 0.015);
+    add(body, new RoundedBoxGeometry(0.56, 0.115, 0.08, 2, 0.035), headMat, side * (W * 0.31), noseY + 0.05, L / 2 + 0.04);
     add(body, new RoundedBoxGeometry(0.1, 0.06, 0.5, 2, 0.025), accentMat, side * (W / 2 + 0.03), noseY - 0.08, L / 2 - 0.35);
   }
 
-  // Tail light bar (rear = -z), plus two round lamps.
+  // Tail light bar (rear = -z), plus two round lamps in chrome rings.
   const tailLightY = cfg.profile[cfg.profile.length - 2][1];
-  add(body, new RoundedBoxGeometry(W * 0.8, 0.11, 0.07, 2, 0.04), tailMat, 0, tailLightY - 0.05, -L / 2 - 0.035);
+  add(body, new RoundedBoxGeometry(W * 0.84, 0.16, 0.06, 2, 0.04), paintDark, 0, tailLightY - 0.05, -L / 2 - 0.02);
+  add(body, new RoundedBoxGeometry(W * 0.8, 0.11, 0.07, 2, 0.04), tailMat, 0, tailLightY - 0.05, -L / 2 - 0.045);
   for (const side of [-1, 1]) {
+    add(body, new THREE.CylinderGeometry(0.165, 0.165, 0.05, 20), paintDark, side * (W * 0.34), tailLightY - 0.25, -L / 2 - 0.02, Math.PI / 2, 0, 0);
     add(body, new THREE.CylinderGeometry(0.13, 0.13, 0.08, 20), tailRoundMat, side * (W * 0.34), tailLightY - 0.25, -L / 2 - 0.04, Math.PI / 2, 0, 0);
+    add(body, new THREE.TorusGeometry(0.14, 0.02, 8, 22), chrome, side * (W * 0.34), tailLightY - 0.25, -L / 2 - 0.062);
   }
 
   // Exhausts.
@@ -647,14 +734,14 @@ export function createDroneModel(index = 0) {
   group.add(body);
   const VT = getVehicleTextures();
   const yellow = new THREE.MeshPhysicalMaterial({
-    color: '#e6b021', map: VT.paint.map, normalMap: VT.paint.normalMap, normalScale: V2(0.6),
-    roughnessMap: VT.paint.roughnessMap, roughness: 0.6, metalness: 0.35, clearcoat: 0.55, clearcoatRoughness: 0.25,
-    clearcoatRoughnessMap: VT.paint.roughnessMap, envMapIntensity: 0.8,
+    color: new THREE.Color('#e6b021').multiplyScalar(0.78), map: VT.paint.map, normalMap: VT.paint.normalMap, normalScale: V2(0.4),
+    roughnessMap: VT.paint.roughnessMap, roughness: 0.45, metalness: 0.45, clearcoat: 0.8, clearcoatRoughness: 0.16,
+    clearcoatRoughnessMap: VT.paint.roughnessMap, envMapIntensity: 0.9,
   });
   yellow.userData.worldUV = true;
   const dark = new THREE.MeshStandardMaterial({
-    color: '#30343c', map: VT.metal.map, normalMap: VT.metal.normalMap, normalScale: V2(0.5),
-    roughnessMap: VT.metal.roughnessMap, roughness: 0.55, metalness: 0.75, envMapIntensity: 0.8,
+    color: '#282c33', map: VT.metal.map, normalMap: VT.metal.normalMap, normalScale: V2(0.35),
+    roughnessMap: VT.metal.roughnessMap, roughness: 0.48, metalness: 0.8, envMapIntensity: 0.9,
   });
   dark.userData.worldUV = true;
   const glass = glassMaterial(VT, 1.6);
@@ -690,6 +777,9 @@ export function createDroneModel(index = 0) {
       pivot.position.set(side * 1.16, 0.48, z);
       const wheel = new THREE.Group();
       addTire(wheel, 0.48, 0.44, tireMats, 22);
+      const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 0.34, 16), tireMats.rubber);
+      barrel.rotation.z = Math.PI / 2;
+      wheel.add(barrel);
       const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.26, 0.47, 14), yellow);
       hub.rotation.z = Math.PI / 2;
       wheel.add(hub);

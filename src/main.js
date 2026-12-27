@@ -26,7 +26,7 @@ import {
   isCircuitUnlocked,
 } from './data.js';
 import { getTrack } from './track.js';
-import { Showroom } from './showroom.js';
+import { Showroom, createCarEnvMap } from './showroom.js';
 import { Race } from './race.js';
 import { GameAudio } from './audio.js';
 import { SONGS } from './songs.js';
@@ -189,7 +189,7 @@ function initRenderer() {
   room.dispose?.();
   pmrem.dispose();
 
-  showroom = new Showroom(envMap);
+  showroom = new Showroom(envMap, createCarEnvMap(renderer));
 
   composer = new EffectComposer(renderer);
   renderPass = new RenderPass(showroom.scene, showroom.camera);

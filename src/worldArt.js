@@ -1161,8 +1161,9 @@ function discBrush(u, v, noise, { count, ringCount, wobble, lobes, twist }) {
   return { rad, rings, streak };
 }
 
-// Car paint: near-white tone map, orange-peel normal, and a gloss map centred on 0.5.
-// Materials multiply the gloss map by a scalar, so races can stay duller than the showroom.
+// Car paint: metallic flake, road film, run-off streaks and stone chips on the tone
+// map, orange-peel normal, and a gloss map centred on 0.5. Materials multiply the
+// gloss map by a scalar, so races can stay duller than the showroom.
 function bakePaintMaps() {
   const S = 512;
   const cloud = fbmField(S, S, 7101, [[3, 3, 0.55], [7, 7, 0.3], [15, 15, 0.15]]);
@@ -1172,16 +1173,30 @@ function bakePaintMaps() {
   const wipeV = noiseField(S, S, 70, 3, 7105);
   const swirl = noiseField(S, S, 26, 26, 7106);
   const dust = fbmField(S, S, 7107, [[5, 5, 0.6], [13, 13, 0.4]]);
+  const streak = noiseField(S, S, 5, 96, 7108);
+  const flake = randField(S * S, 7109);
+  const chips = randField(S * S, 7110);
   return bakeSurface(S, S, (x, y, u, v, i, px) => {
     const wl = sstep(0.965, 0.995, ridge(wipeH, i)) + sstep(0.97, 0.995, ridge(wipeV, i)) * 0.8;
     const sw = sstep(0.975, 0.998, ridge(swirl, i));
     const scuff = sstep(0.72, 0.92, dust[i]);
-    const tone = 0.935 + (cloud[i] - 0.5) * 0.08 + (fine[i] - 0.5) * 0.04 + (grain[i] - 0.5) * 0.025 - scuff * 0.045;
-    const c = clamp01(tone) * 255;
-    px.r = c; px.g = c; px.b = c;
-    px.h = 0.5 + (fine[i] - 0.5) * 0.22 + (grain[i] - 0.5) * 0.12 + (cloud[i] - 0.5) * 0.1;
-    px.rough = clamp01(0.5 + (cloud[i] - 0.5) * 0.42 + (fine[i] - 0.5) * 0.16 + scuff * 0.3 + wl * 0.3 + sw * 0.28);
-  }, { normalStrength: 1.8 });
+    const film = sstep(0.54, 0.88, cloud[i] * 0.55 + dust[i] * 0.45);
+    const run = sstep(0.62, 0.9, streak[i]) * 0.45;
+    const fl = flake[i];
+    const spark = fl > 0.935 ? (fl - 0.935) / 0.065 : 0;
+    const darkFl = fl < 0.06 ? 1 - fl / 0.06 : 0;
+    const chip = chips[i] > 0.9978 ? 1 : 0;
+    const dirt = clamp01(film * 0.55 + run * 0.6 + scuff * 0.35);
+    let tone = 0.875 + (cloud[i] - 0.5) * 0.06 + (fine[i] - 0.5) * 0.035 + (grain[i] - 0.5) * 0.02
+      + spark * 0.15 - darkFl * 0.11 - scuff * 0.04 - wl * 0.03 + dirt * 0.07;
+    tone = clamp01(tone) * (1 - chip * 0.58);
+    px.r = clamp01(tone * (1 + dirt * 0.03)) * 255;
+    px.g = clamp01(tone * (1 - dirt * 0.03)) * 255;
+    px.b = clamp01(tone * (1 - dirt * 0.13)) * 255;
+    px.h = 0.5 + (fine[i] - 0.5) * 0.07 + (grain[i] - 0.5) * 0.04 + (cloud[i] - 0.5) * 0.03
+      + (spark - darkFl) * 0.02 - chip * 0.3 - wl * 0.01;
+    px.rough = clamp01(0.44 + (cloud[i] - 0.5) * 0.32 + (fine[i] - 0.5) * 0.1 + scuff * 0.28 + wl * 0.26 + sw * 0.24 + dirt * 0.26 - spark * 0.08);
+  }, { normalStrength: 1.1 });
 }
 
 // Carbon fibre: 2x2 twill weave with fibre striations and resin gloss variation.
@@ -1207,7 +1222,7 @@ function bakeCarbonMaps() {
   }, { normalStrength: 2.4 });
 }
 
-// Glass: tint and dust film on the colour map, smudges, water spots and wipe lines
+// Side glass: dark tint with a thin dust film, smudges, water spots and wipe lines
 // on the gloss map, roller-wave distortion on the normal map.
 function bakeGlassMaps() {
   const S = 512;
@@ -1219,15 +1234,45 @@ function bakeGlassMaps() {
   const fine = noiseField(S, S, 150, 150, 7306);
   const wave = fbmField(S, S, 7307, [[3, 3, 0.6], [8, 8, 0.4]]);
   return bakeSurface(S, S, (x, y, u, v, i, px) => {
-    const dustF = sstep(0.48, 0.84, dust[i] * 0.72 + smudge[i] * 0.28);
+    const dustF = sstep(0.52, 0.86, dust[i] * 0.72 + smudge[i] * 0.28);
     const ring = sstep(0.60, 0.64, spots[i]) * (1 - sstep(0.64, 0.70, spots[i]));
     const drop = sstep(0.70, 0.76, spots[i]);
     const wipe = sstep(0.958, 0.995, ridge(wipeH, i)) * 0.7 + sstep(0.965, 0.995, ridge(wipeV, i)) * 0.4;
-    const lum = clamp01(0.36 + dustF * 0.3 + ring * 0.16 + drop * 0.08 - wipe * 0.12 + (fine[i] - 0.5) * 0.05);
-    px.r = lum * 0.84 * 255; px.g = lum * 0.96 * 255; px.b = lum * 1.08 * 255;
-    px.h = 0.5 + (wave[i] - 0.5) * 0.3 + drop * 0.08 + ring * 0.05;
-    px.rough = clamp01(0.04 + dustF * 0.25 + ring * 0.22 + drop * 0.1 + (smudge[i] - 0.5) * 0.08 + wipe * 0.09);
-  }, { normalStrength: 0.9 });
+    const lum = clamp01(0.07 + dustF * 0.17 + ring * 0.11 + drop * 0.06 - wipe * 0.04 + (fine[i] - 0.5) * 0.025);
+    px.r = lum * 0.8 * 255; px.g = lum * 0.92 * 255; px.b = lum * 1.06 * 255;
+    px.h = 0.5 + (wave[i] - 0.5) * 0.26 + drop * 0.07 + ring * 0.04;
+    px.rough = clamp01(0.035 + dustF * 0.28 + ring * 0.22 + drop * 0.09 + (smudge[i] - 0.5) * 0.05 + wipe * 0.07);
+  }, { normalStrength: 0.8 });
+}
+
+// Windshield: darker tinted glass with a ceramic frit border (solid edge plus a dot
+// matrix fade), a shaded top band, dust and cleaner wiper-swept arcs.
+function bakeWindshieldMaps() {
+  const W = 512, H = 256;
+  const smudge = fbmField(W, H, 7311, [[2, 3, 0.5], [5, 7, 0.3], [11, 14, 0.2]]);
+  const dust = fbmField(W, H, 7312, [[4, 3, 0.55], [9, 6, 0.45]]);
+  const spots = noiseField(W, H, 30, 16, 7313);
+  const fine = noiseField(W, H, 150, 80, 7314);
+  const wave = fbmField(W, H, 7315, [[3, 2, 0.6], [8, 6, 0.4]]);
+  const asp = W / H;
+  return bakeSurface(W, H, (x, y, u, v, i, px) => {
+    const edge = Math.min(x, W - 1 - x, y, H - 1 - y);
+    const solid = 1 - sstep(5, 10, edge);
+    const dots = (edge < 30 && ((x + y) & 1) === 0) ? 1 - sstep(10, 30, edge) : 0;
+    const frit = clamp01(Math.max(solid, dots * 0.92));
+    // Two wiper sweeps leave cleaner arcs across the lower half.
+    const a1 = Math.abs(Math.hypot((u - 0.32) * asp, v - 0.06) - 0.5);
+    const a2 = Math.abs(Math.hypot((u - 0.68) * asp, v - 0.06) - 0.5);
+    const swept = (1 - sstep(0.025, 0.075, Math.min(a1, a2))) * sstep(0.02, 0.1, v) * (1 - sstep(0.62, 0.72, v));
+    const dustF = sstep(0.5, 0.86, dust[i] * 0.72 + smudge[i] * 0.28) * (1 - swept * 0.8);
+    const ring = sstep(0.60, 0.64, spots[i]) * (1 - sstep(0.64, 0.70, spots[i]));
+    const topBand = 1 - sstep(0.0, 0.22, v);
+    let lum = clamp01(0.065 + dustF * 0.17 + ring * 0.09 + (fine[i] - 0.5) * 0.025 + swept * 0.025) * (1 - topBand * 0.35);
+    lum = mixNum(lum, 0.012, frit);
+    px.r = lum * 0.8 * 255; px.g = lum * 0.92 * 255; px.b = lum * 1.06 * 255;
+    px.h = 0.5 + (wave[i] - 0.5) * 0.24 + ring * 0.03 - frit * 0.12;
+    px.rough = clamp01(mixNum(0.035 + dustF * 0.26 + ring * 0.2 + (smudge[i] - 0.5) * 0.04, 0.55, frit));
+  }, { normalStrength: 0.7 });
 }
 
 // Chrome and bare metal: brushed streaks, hairline scratches, tarnish and water haze.
@@ -1268,6 +1313,33 @@ function bakeRimMaps() {
     px.h = 0.5 + (rings - 0.5) * 0.24 + (streak - 0.5) * 0.14 + dustAmt * 0.05 - scuffAmt * 0.12;
     px.rough = clamp01(0.5 + (streak - 0.5) * 0.34 + (rings - 0.5) * 0.1 + dustAmt * 0.38 + scuffAmt * 0.25 + (1 - recess) * 0.2);
   }, { normalStrength: 1.8 });
+}
+
+// Brake disc face: lathe-brushed steel with cross-drilled holes, wear marks and dark
+// dust near the hub. Mapped onto the cylinder cap (centre 0.5, 0.5).
+function bakeBrakeMaps() {
+  const S = 256;
+  const angNoise = randField(540, 7512);
+  const dust = fbmField(S, S, 7513, [[3, 3, 0.6], [7, 7, 0.4]]);
+  return bakeSurface(S, S, (x, y, u, v, i, px) => {
+    const { rad, rings, streak } = discBrush(u, v, angNoise, { count: 540, ringCount: 46, wobble: 0.35, lobes: 2, twist: 18 });
+    const a = Math.atan2(v - 0.5, u - 0.5);
+    const holeRing = (r0, n, ph) => {
+      const k = ((a / (Math.PI * 2) + 0.5) * n + ph) % 1;
+      const hx = (k - 0.5) * ((Math.PI * 2) / n) * rad * S;
+      const hy = (rad - r0) * (S / 2);
+      return 1 - sstep(3.2, 5.2, Math.hypot(hx, hy));
+    };
+    const holes = Math.max(holeRing(0.42, 18, 0), holeRing(0.56, 24, 0.5));
+    const wear = sstep(0.42, 0.84, dust[i]) * 0.5 + (1 - clamp01(rad)) * 0.25;
+    let tone = 0.74 + (rings - 0.5) * 0.14 + (streak - 0.5) * 0.14 - wear * 0.2 - holes * 0.65;
+    const hub = 1 - sstep(0.2, 0.26, rad);
+    tone = mixNum(tone, 0.3, hub);
+    const c = clamp01(tone) * 255;
+    px.r = c; px.g = c * 0.99; px.b = c * 0.97;
+    px.h = 0.5 + (rings - 0.5) * 0.18 + (streak - 0.5) * 0.1 - holes * 0.4 - hub * 0.1;
+    px.rough = clamp01(0.34 + (streak - 0.5) * 0.28 + (rings - 0.5) * 0.08 + wear * 0.4 + holes * 0.4);
+  }, { normalStrength: 2.2 });
 }
 
 // Plain black rubber for tire shoulders and trim.
@@ -1312,8 +1384,8 @@ function bakeTreadMaps() {
 }
 
 // Raised lettering curved around a circle, upright on the top arc or the bottom arc.
-function drawArcText(ctx, text, cx, cy, radius, centerAngle, bottom) {
-  const fontPx = Math.round(radius * 0.185);
+function drawArcText(ctx, text, cx, cy, radius, centerAngle, bottom, fontScale = 0.185) {
+  const fontPx = Math.round(radius * fontScale);
   ctx.save();
   ctx.font = `900 ${fontPx}px "Arial Black", Arial, sans-serif`;
   ctx.textAlign = 'center';
@@ -1339,7 +1411,8 @@ function drawArcText(ctx, text, cx, cy, radius, centerAngle, bottom) {
   ctx.restore();
 }
 
-// Tire sidewall: concentric ribs, raised lettering, rim-protector bead, scuffs and dust.
+// Tire sidewall: concentric mould ribs, a rim-protector bead, small near-black
+// lettering, size and DOT codes, curb scuffs and a dust film.
 function bakeSidewallMaps() {
   const S = 512, C = S / 2;
   const [colC, col] = grayCanvas(S, S, '#131317');
@@ -1347,36 +1420,68 @@ function bakeSidewallMaps() {
   const [rghC, rgh] = grayCanvas(S, S, '#e2e2e2');
   const rand = mulberry32(8101);
   const g = col.createRadialGradient(C, C, S * 0.12, C, C, S * 0.5);
-  g.addColorStop(0, '#1a1a1e'); g.addColorStop(0.62, '#131317'); g.addColorStop(1, '#0b0b0d');
+  g.addColorStop(0, '#17171b'); g.addColorStop(0.62, '#111115'); g.addColorStop(1, '#0a0a0c');
   col.fillStyle = g; col.fillRect(0, 0, S, S);
-  for (let r = 150; r <= 250; r += 7) {
-    col.strokeStyle = 'rgba(255,255,255,0.03)'; col.lineWidth = 1;
+  for (let r = 152; r <= 244; r += 4) {
+    col.strokeStyle = 'rgba(255,255,255,0.028)'; col.lineWidth = 1;
     col.beginPath(); col.arc(C, C, r, 0, Math.PI * 2); col.stroke();
-    col.strokeStyle = 'rgba(0,0,0,0.2)';
-    col.beginPath(); col.arc(C, C, r + 2.2, 0, Math.PI * 2); col.stroke();
-    hgt.strokeStyle = 'rgba(255,255,255,0.18)'; hgt.lineWidth = 1;
+    col.strokeStyle = 'rgba(0,0,0,0.22)';
+    col.beginPath(); col.arc(C, C, r + 1.6, 0, Math.PI * 2); col.stroke();
+    hgt.strokeStyle = 'rgba(255,255,255,0.16)'; hgt.lineWidth = 1;
     hgt.beginPath(); hgt.arc(C, C, r, 0, Math.PI * 2); hgt.stroke();
   }
-  for (const [ctx, style] of [[col, '#26262b'], [hgt, '#c4c4c4'], [rgh, '#c0c0c0']]) {
-    ctx.strokeStyle = style; ctx.lineWidth = 5;
-    ctx.beginPath(); ctx.arc(C, C, 163, 0, Math.PI * 2); ctx.stroke();
+  // Rim-protector bead, bead ring and shoulder seam.
+  for (const [rad, lw, cStyle, hStyle, rStyle] of [
+    [168, 6, '#202026', '#d4d4d4', '#b6b6b6'],
+    [174, 2, '#1a1a1f', '#9a9a9a', '#c8c8c8'],
+    [212, 3, '#0e0e11', '#808080', '#c0c0c0'],
+  ]) {
+    col.strokeStyle = cStyle; col.lineWidth = lw;
+    col.beginPath(); col.arc(C, C, rad, 0, Math.PI * 2); col.stroke();
+    hgt.strokeStyle = hStyle; hgt.lineWidth = lw;
+    hgt.beginPath(); hgt.arc(C, C, rad, 0, Math.PI * 2); hgt.stroke();
+    rgh.strokeStyle = rStyle; rgh.lineWidth = lw;
+    rgh.beginPath(); rgh.arc(C, C, rad, 0, Math.PI * 2); rgh.stroke();
   }
-  for (let k = 0; k < 7; k++) {
-    const r0 = 170 + rand() * 60, a0 = rand() * 6.28, len = 0.25 + rand() * 0.8, lw = 2 + rand() * 6;
-    col.strokeStyle = `rgba(150,140,126,${0.06 + rand() * 0.11})`; col.lineWidth = lw;
+  // Curb scuffs and dust arcs.
+  for (let k = 0; k < 9; k++) {
+    const r0 = 178 + rand() * 52, a0 = rand() * 6.28, len = 0.2 + rand() * 0.7, lw = 2 + rand() * 5;
+    col.strokeStyle = `rgba(140,130,116,${0.05 + rand() * 0.1})`; col.lineWidth = lw;
     col.beginPath(); col.arc(C, C, r0, a0, a0 + len); col.stroke();
     hgt.strokeStyle = 'rgba(40,40,40,0.5)'; hgt.lineWidth = Math.max(1.5, lw * 0.6);
     hgt.beginPath(); hgt.arc(C, C, r0, a0, a0 + len); hgt.stroke();
     rgh.strokeStyle = 'rgba(255,255,255,0.5)'; rgh.lineWidth = lw;
     rgh.beginPath(); rgh.arc(C, C, r0, a0, a0 + len); rgh.stroke();
   }
-  const tr = 186;
-  for (const [ctx, style] of [[col, '#53535c'], [hgt, '#e8e8e8'], [rgh, '#b4b4b4']]) {
+  // Fine dust film over the outer sidewall.
+  const dg = col.createRadialGradient(C, C, S * 0.33, C, C, S * 0.5);
+  dg.addColorStop(0, 'rgba(120,108,90,0)'); dg.addColorStop(0.7, 'rgba(120,108,90,0.07)'); dg.addColorStop(1, 'rgba(110,98,82,0.13)');
+  col.fillStyle = dg; col.fillRect(0, 0, S, S);
+  // Small moulded lettering: raised but near-black, like a real performance tire.
+  const tr = 190;
+  for (const [ctx, style] of [[col, '#34343b'], [hgt, '#dcdcdc'], [rgh, '#b0b0b0']]) {
     ctx.fillStyle = style;
-    drawArcText(ctx, 'REDLINE 2044', C, C, tr, -Math.PI / 2, false);
-    drawArcText(ctx, 'RADIAL · TUBELESS', C, C, tr, Math.PI / 2, true);
+    drawArcText(ctx, 'REDLINE 2044', C, C, tr, -Math.PI / 2, false, 0.095);
+    drawArcText(ctx, 'RADIAL · TUBELESS', C, C, tr, Math.PI / 2, true, 0.095);
   }
-  return canvasSurface(colC, rghC, hgtC, { normalStrength: 2.2 });
+  // Size code and DOT block on the lower arcs.
+  for (const [ctx, style] of [[col, '#2b2b31'], [hgt, '#c0c0c0'], [rgh, '#bcbcbc']]) {
+    ctx.fillStyle = style;
+    drawArcText(ctx, '295/35 ZR18', C, C, tr, Math.PI * 0.78, false, 0.072);
+    drawArcText(ctx, 'DOT R4X', C, C, tr, Math.PI * 0.22, true, 0.072);
+  }
+  // Small notch marks near the shoulder.
+  for (const [ctx, style] of [[col, 'rgba(80,80,88,0.5)'], [hgt, 'rgba(200,200,200,0.55)']]) {
+    ctx.strokeStyle = style; ctx.lineWidth = 2;
+    for (let i = 0; i < 40; i++) {
+      const a = (i / 40) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.moveTo(C + Math.cos(a) * 202, C + Math.sin(a) * 202);
+      ctx.lineTo(C + Math.cos(a) * (i % 4 === 0 ? 209 : 206), C + Math.sin(a) * (i % 4 === 0 ? 209 : 206));
+      ctx.stroke();
+    }
+  }
+  return canvasSurface(colC, rghC, hgtC, { normalStrength: 2.0 });
 }
 
 // Chassis and underbody: road dust, grime blotches and coarse grit on dark steel.
@@ -1416,99 +1521,131 @@ function bakeExhaustMaps() {
   }, { normalStrength: 1.5, aniso: 4 });
 }
 
-// Headlight lens: reflector housing with two round projectors, separate glow map.
+// Headlight lens: dark housing with two projector units, a slim daytime light blade
+// and amber corner indicators, plus a separate glow map. 4:1 to match the lamp bar.
 function bakeHeadLensMaps() {
-  const W = 256, H = 128, TAU = Math.PI * 2;
+  const W = 256, H = 64, TAU = Math.PI * 2;
   const draw = (ctx, mode) => {
-    const cy = H * 0.5, R = H * 0.37;
+    const cy = H * 0.5, R = H * 0.34;
     if (mode === 'c') {
       const bg = ctx.createLinearGradient(0, 0, 0, H);
-      bg.addColorStop(0, '#3a3d44'); bg.addColorStop(0.5, '#181a1f'); bg.addColorStop(1, '#0c0d10');
+      bg.addColorStop(0, '#33373e'); bg.addColorStop(0.45, '#16181d'); bg.addColorStop(1, '#0a0b0e');
       ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
-      for (let y = 4; y < H; y += 5) { ctx.fillStyle = 'rgba(255,255,255,0.05)'; ctx.fillRect(0, y, W, 1); }
-      ctx.strokeStyle = 'rgba(190,195,205,0.5)'; ctx.lineWidth = 3; ctx.strokeRect(3, 3, W - 6, H - 6);
+      for (let y = 3; y < H; y += 4) { ctx.fillStyle = 'rgba(255,255,255,0.045)'; ctx.fillRect(0, y, W, 1); }
+      ctx.strokeStyle = 'rgba(196,202,212,0.55)'; ctx.lineWidth = 2; ctx.strokeRect(2, 2, W - 4, H - 4);
     } else if (mode === 'g') {
       ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
     } else if (mode === 'h') {
-      ctx.fillStyle = '#5a5a5a'; ctx.fillRect(0, 0, W, H);
-      for (let y = 4; y < H; y += 5) { ctx.fillStyle = '#6a6a6a'; ctx.fillRect(0, y, W, 2); }
+      ctx.fillStyle = '#4e4e4e'; ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = '#5c5c5c'; for (let y = 3; y < H; y += 4) ctx.fillRect(0, y, W, 2);
+      ctx.strokeStyle = '#c8c8c8'; ctx.lineWidth = 2; ctx.strokeRect(2, 2, W - 4, H - 4);
     } else {
       ctx.fillStyle = '#6a6a6a'; ctx.fillRect(0, 0, W, H);
     }
     for (const cx of [W * 0.27, W * 0.73]) {
       if (mode === 'c') {
-        ctx.fillStyle = '#08090c'; ctx.beginPath(); ctx.arc(cx, cy, R * 1.08, 0, TAU); ctx.fill();
-        const rf = ctx.createRadialGradient(cx, cy, R * 0.2, cx, cy, R);
-        rf.addColorStop(0, '#e8ecf2'); rf.addColorStop(0.45, '#9aa4b2'); rf.addColorStop(0.8, '#4a525e'); rf.addColorStop(1, '#1a1d22');
+        ctx.fillStyle = '#050608'; ctx.beginPath(); ctx.arc(cx, cy, R * 1.12, 0, TAU); ctx.fill();
+        const rf = ctx.createRadialGradient(cx, cy, R * 0.25, cx, cy, R);
+        rf.addColorStop(0, '#f0f3f8'); rf.addColorStop(0.4, '#a7b1bf'); rf.addColorStop(0.8, '#4d5561'); rf.addColorStop(1, '#1b1e24');
         ctx.fillStyle = rf; ctx.beginPath(); ctx.arc(cx, cy, R, 0, TAU); ctx.fill();
-        ctx.fillStyle = '#07090c'; ctx.beginPath(); ctx.arc(cx, cy, R * 0.66, 0, TAU); ctx.fill();
-        const lg = ctx.createRadialGradient(cx - R * 0.15, cy - R * 0.15, 1, cx, cy, R * 0.62);
-        lg.addColorStop(0, '#ffffff'); lg.addColorStop(0.35, '#bfe0ff'); lg.addColorStop(0.75, '#39557a'); lg.addColorStop(1, '#0c1420');
-        ctx.fillStyle = lg; ctx.beginPath(); ctx.arc(cx, cy, R * 0.62, 0, TAU); ctx.fill();
-        ctx.strokeStyle = 'rgba(255,255,255,0.5)'; ctx.lineWidth = 1.5;
+        ctx.fillStyle = '#06080b'; ctx.beginPath(); ctx.arc(cx, cy, R * 0.68, 0, TAU); ctx.fill();
+        const lg = ctx.createRadialGradient(cx - R * 0.16, cy - R * 0.16, 1, cx, cy, R * 0.64);
+        lg.addColorStop(0, '#ffffff'); lg.addColorStop(0.32, '#cfe6ff'); lg.addColorStop(0.72, '#3f5c82'); lg.addColorStop(1, '#0c1420');
+        ctx.fillStyle = lg; ctx.beginPath(); ctx.arc(cx, cy, R * 0.64, 0, TAU); ctx.fill();
+        ctx.strokeStyle = 'rgba(255,255,255,0.45)'; ctx.lineWidth = 1.2;
         for (const k of [0.34, 0.5]) { ctx.beginPath(); ctx.arc(cx, cy, R * k, 0, TAU); ctx.stroke(); }
       } else if (mode === 'g') {
-        const core = ctx.createRadialGradient(cx, cy, 0, cx, cy, R * 0.62);
-        core.addColorStop(0, 'rgba(255,255,255,1)'); core.addColorStop(0.38, 'rgba(255,238,200,0.92)'); core.addColorStop(0.8, 'rgba(255,206,140,0.42)'); core.addColorStop(1, 'rgba(255,190,110,0.05)');
-        ctx.fillStyle = core; ctx.beginPath(); ctx.arc(cx, cy, R * 0.62, 0, TAU); ctx.fill();
-        const outer = ctx.createRadialGradient(cx, cy, R * 0.62, cx, cy, R);
-        outer.addColorStop(0, 'rgba(255,224,170,0.5)'); outer.addColorStop(0.6, 'rgba(255,200,130,0.22)'); outer.addColorStop(1, 'rgba(255,190,120,0.05)');
+        const core = ctx.createRadialGradient(cx, cy, 0, cx, cy, R * 0.64);
+        core.addColorStop(0, 'rgba(255,255,255,1)'); core.addColorStop(0.36, 'rgba(255,240,208,0.9)'); core.addColorStop(0.8, 'rgba(255,210,150,0.4)'); core.addColorStop(1, 'rgba(255,196,120,0.04)');
+        ctx.fillStyle = core; ctx.beginPath(); ctx.arc(cx, cy, R * 0.64, 0, TAU); ctx.fill();
+        const outer = ctx.createRadialGradient(cx, cy, R * 0.64, cx, cy, R);
+        outer.addColorStop(0, 'rgba(255,228,180,0.42)'); outer.addColorStop(0.6, 'rgba(255,204,140,0.18)'); outer.addColorStop(1, 'rgba(255,196,128,0.03)');
         ctx.fillStyle = outer; ctx.beginPath(); ctx.arc(cx, cy, R, 0, TAU); ctx.fill();
       } else if (mode === 'h') {
-        ctx.strokeStyle = '#d8d8d8'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(cx, cy, R * 0.86, 0, TAU); ctx.stroke();
-        const hgd = ctx.createRadialGradient(cx, cy, 0, cx, cy, R * 0.62);
-        hgd.addColorStop(0, '#f0f0f0'); hgd.addColorStop(0.7, '#c8c8c8'); hgd.addColorStop(1, '#909090');
-        ctx.fillStyle = hgd; ctx.beginPath(); ctx.arc(cx, cy, R * 0.62, 0, TAU); ctx.fill();
+        ctx.strokeStyle = '#dadada'; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.arc(cx, cy, R * 1.08, 0, TAU); ctx.stroke();
+        const hgd = ctx.createRadialGradient(cx, cy, 0, cx, cy, R * 0.64);
+        hgd.addColorStop(0, '#f2f2f2'); hgd.addColorStop(0.7, '#c6c6c6'); hgd.addColorStop(1, '#8c8c8c');
+        ctx.fillStyle = hgd; ctx.beginPath(); ctx.arc(cx, cy, R * 0.64, 0, TAU); ctx.fill();
       } else {
-        ctx.fillStyle = '#2a2a2a'; ctx.beginPath(); ctx.arc(cx, cy, R * 0.62, 0, TAU); ctx.fill();
+        ctx.fillStyle = '#262626'; ctx.beginPath(); ctx.arc(cx, cy, R * 0.64, 0, TAU); ctx.fill();
+      }
+    }
+    // Slim daytime running light blade along the lower edge.
+    const dx0 = W * 0.08, dx1 = W * 0.92, dy = H * 0.82, dh = H * 0.08;
+    if (mode === 'c') {
+      ctx.fillStyle = '#0c0e12'; ctx.fillRect(dx0 - 2, dy - 2, dx1 - dx0 + 4, dh + 4);
+      const dg = ctx.createLinearGradient(0, dy, 0, dy + dh);
+      dg.addColorStop(0, '#e9f1ff'); dg.addColorStop(0.5, '#9fb5d2'); dg.addColorStop(1, '#3a4659');
+      ctx.fillStyle = dg; ctx.fillRect(dx0, dy, dx1 - dx0, dh);
+    } else if (mode === 'g') {
+      const dg = ctx.createLinearGradient(0, dy, 0, dy + dh);
+      dg.addColorStop(0, 'rgba(210,230,255,0.7)'); dg.addColorStop(1, 'rgba(150,190,255,0.35)');
+      ctx.fillStyle = dg; ctx.fillRect(dx0, dy, dx1 - dx0, dh);
+    } else if (mode === 'h') {
+      ctx.fillStyle = '#b0b0b0'; ctx.fillRect(dx0, dy, dx1 - dx0, dh);
+    } else {
+      ctx.fillStyle = '#404040'; ctx.fillRect(dx0, dy, dx1 - dx0, dh);
+    }
+    // Amber corner indicators.
+    for (const ix of [7, W - 15]) {
+      if (mode === 'c') {
+        const ig = ctx.createLinearGradient(0, H * 0.22, 0, H * 0.78);
+        ig.addColorStop(0, '#ffc56a'); ig.addColorStop(0.5, '#c9761c'); ig.addColorStop(1, '#5a3108');
+        ctx.fillStyle = ig; ctx.fillRect(ix, H * 0.22, 8, H * 0.56);
+      } else if (mode === 'g') {
+        ctx.fillStyle = 'rgba(255,176,80,0.5)'; ctx.fillRect(ix, H * 0.22, 8, H * 0.56);
+      } else if (mode === 'h') {
+        ctx.fillStyle = '#b8b8b8'; ctx.fillRect(ix, H * 0.22, 8, H * 0.56);
+      } else {
+        ctx.fillStyle = '#3c3c3c'; ctx.fillRect(ix, H * 0.22, 8, H * 0.56);
       }
     }
   };
-  return lensSurface(W, H, draw, 2.2);
+  return lensSurface(W, H, draw, 2.0);
 }
 
-// Tail light bar: a row of LED cells in a dark bezel.
+// Tail light bar: slim LED blades in a dark housing, 16:1 like the bar mesh.
 function bakeTailLensMaps() {
-  const W = 256, H = 64;
+  const W = 512, H = 32;
   const draw = (ctx, mode) => {
     if (mode === 'c') {
       const bg = ctx.createLinearGradient(0, 0, 0, H);
-      bg.addColorStop(0, '#2b1216'); bg.addColorStop(0.5, '#12080a'); bg.addColorStop(1, '#070506');
+      bg.addColorStop(0, '#2c1418'); bg.addColorStop(0.5, '#120a0c'); bg.addColorStop(1, '#070506');
       ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
-      ctx.fillStyle = 'rgba(255,255,255,0.07)'; for (let y = 6; y < H; y += 8) ctx.fillRect(6, y, W - 12, 2);
+      ctx.strokeStyle = 'rgba(180,186,198,0.45)'; ctx.lineWidth = 2; ctx.strokeRect(1, 1, W - 2, H - 2);
     } else if (mode === 'g') {
       ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
     } else if (mode === 'h') {
-      ctx.fillStyle = '#5c5c5c'; ctx.fillRect(0, 0, W, H);
-      ctx.fillStyle = '#6e6e6e'; for (let y = 6; y < H; y += 8) ctx.fillRect(6, y, W - 12, 2);
+      ctx.fillStyle = '#4c4c4c'; ctx.fillRect(0, 0, W, H);
+      ctx.strokeStyle = '#b8b8b8'; ctx.lineWidth = 2; ctx.strokeRect(1, 1, W - 2, H - 2);
     } else {
-      ctx.fillStyle = '#787878'; ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = '#707070'; ctx.fillRect(0, 0, W, H);
     }
-    const n = 12, x0 = 12, cw = (W - 24) / n;
+    const n = 20, x0 = 10, cw = (W - 20) / n;
     for (let i = 0; i < n; i++) {
-      const x = x0 + i * cw + 2, y = 14, ww = cw - 4, hh = H - 28;
+      const x = x0 + i * cw + 2, ww = cw - 4, y = H * 0.26, hh = H * 0.48;
+      const k = 0.7 + 0.3 * Math.sin((i / n) * Math.PI);
       if (mode === 'c') {
         const cg = ctx.createLinearGradient(0, y, 0, y + hh);
-        cg.addColorStop(0, '#ff6a58'); cg.addColorStop(0.45, '#c41f2c'); cg.addColorStop(1, '#5c0d14');
+        cg.addColorStop(0, '#ff8070'); cg.addColorStop(0.45, '#c7202c'); cg.addColorStop(1, '#5a0c13');
         ctx.fillStyle = cg; ctx.fillRect(x, y, ww, hh);
-        ctx.fillStyle = 'rgba(255,220,200,0.5)'; ctx.fillRect(x + ww * 0.25, y + hh * 0.18, ww * 0.5, hh * 0.22);
+        ctx.fillStyle = 'rgba(255,224,208,0.5)'; ctx.fillRect(x + ww * 0.25, y + hh * 0.16, ww * 0.5, hh * 0.24);
       } else if (mode === 'g') {
-        const k = 0.72 + 0.28 * Math.sin((i / n) * Math.PI);
         const core = ctx.createLinearGradient(0, y, 0, y + hh);
-        core.addColorStop(0, `rgba(255,150,120,${0.9 * k})`); core.addColorStop(0.45, `rgba(255,46,58,${0.85 * k})`); core.addColorStop(1, `rgba(190,20,36,${0.6 * k})`);
+        core.addColorStop(0, `rgba(255,140,112,${0.85 * k})`); core.addColorStop(0.45, `rgba(255,44,56,${0.85 * k})`); core.addColorStop(1, `rgba(190,20,36,${0.55 * k})`);
         ctx.fillStyle = core; ctx.fillRect(x, y, ww, hh);
-        ctx.fillStyle = `rgba(255,236,214,${0.85 * k})`; ctx.fillRect(x + ww * 0.28, y + hh * 0.22, ww * 0.44, hh * 0.3);
+        ctx.fillStyle = `rgba(255,236,214,${0.8 * k})`; ctx.fillRect(x + ww * 0.28, y + hh * 0.22, ww * 0.44, hh * 0.3);
       } else if (mode === 'h') {
-        ctx.fillStyle = '#b4b4b4'; ctx.fillRect(x, y, ww, hh);
+        ctx.fillStyle = '#b2b2b2'; ctx.fillRect(x, y, ww, hh);
         ctx.fillStyle = '#8a8a8a'; ctx.fillRect(x + ww / 2 - 1, y, 2, hh);
       } else {
-        ctx.fillStyle = '#262626'; ctx.fillRect(x, y, ww, hh);
+        ctx.fillStyle = '#242424'; ctx.fillRect(x, y, ww, hh);
       }
     }
-    if (mode === 'g') { ctx.fillStyle = 'rgba(255,80,70,0.5)'; ctx.fillRect(8, H / 2 - 2, W - 16, 4); }
-    if (mode === 'c') { ctx.fillStyle = 'rgba(255,150,140,0.35)'; ctx.fillRect(8, H / 2 - 1.5, W - 16, 3); }
+    if (mode === 'g') { ctx.fillStyle = 'rgba(255,70,60,0.35)'; ctx.fillRect(8, H / 2 - 1, W - 16, 2); }
+    if (mode === 'c') { ctx.fillStyle = 'rgba(255,150,140,0.3)'; ctx.fillRect(8, H / 2 - 1, W - 16, 2); }
   };
-  return lensSurface(W, H, draw, 2.0);
+  return lensSurface(W, H, draw, 1.8);
 }
 
 // Round tail lamp: concentric LED rings mapped onto a cylinder cap.
@@ -1555,15 +1692,21 @@ export function makeDoorRoundel(number, accent = '#ff7a2a', accent2 = '#ffd35a')
     const c = w / 2;
     const rand = mulberry32(hashString(String(number) + accent) & 0xffff);
     ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = '#ebe6d8';
+    ctx.fillStyle = '#dfd9c8';
     ctx.beginPath(); ctx.arc(c, c, 112, 0, Math.PI * 2); ctx.fill();
-    // road film and small stains on the vinyl
-    for (let i = 0; i < 70; i++) {
-      ctx.fillStyle = rand() < 0.55 ? 'rgba(60,55,48,0.10)' : 'rgba(255,255,255,0.12)';
+    // road film, small stains and hairline scratches on the vinyl
+    for (let i = 0; i < 90; i++) {
+      ctx.fillStyle = rand() < 0.55 ? 'rgba(60,55,48,0.11)' : 'rgba(255,255,255,0.10)';
       const a = rand() * 6.28, r = rand() * 104;
       ctx.beginPath();
       ctx.ellipse(c + Math.cos(a) * r, c + Math.sin(a) * r, 2 + rand() * 9, 1 + rand() * 4, rand() * 3, 0, Math.PI * 2);
       ctx.fill();
+    }
+    ctx.strokeStyle = 'rgba(40,36,30,0.22)'; ctx.lineWidth = 1.5;
+    for (let i = 0; i < 9; i++) {
+      const a = rand() * 6.28, r = 20 + rand() * 80;
+      const x0 = c + Math.cos(a) * r, y0 = c + Math.sin(a) * r, ang = rand() * 6.28, len = 14 + rand() * 34;
+      ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x0 + Math.cos(ang) * len, y0 + Math.sin(ang) * len); ctx.stroke();
     }
     ctx.lineWidth = 16; ctx.strokeStyle = '#14161c';
     ctx.beginPath(); ctx.arc(c, c, 112, 0, Math.PI * 2); ctx.stroke();
@@ -1598,8 +1741,10 @@ export function getVehicleTextures() {
     paint: bakePaintMaps(),
     carbon: bakeCarbonMaps(),
     glass: bakeGlassMaps(),
+    windshield: bakeWindshieldMaps(),
     metal: bakeMetalMaps(),
     rim: bakeRimMaps(),
+    brake: bakeBrakeMaps(),
     rubber: bakeRubberMaps(),
     tread: bakeTreadMaps(),
     sidewall: bakeSidewallMaps(),
